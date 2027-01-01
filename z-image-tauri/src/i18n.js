@@ -778,8 +778,8 @@ const PATTERN_RULES = [
   },
   {
     re: /^已选\s*(\d+)\s*款对比\s*·\s*(.+)$/,
-    en: (_, n, names) => `${n} selected · ${names}`,
-    ja: (_, n, names) => `${n} モデル比較 · ${names}`,
+    en: (_, n, names) => `${n} selected · ${names.replace(/\s*等$/, "…")}`,
+    ja: (_, n, names) => `${n} モデル比較 · ${names.replace(/\s*等$/, " ほか")}`,
   },
   {
     re: /^含\s*LTX-2\.3\s*音画视频等全部\s*(\d+)\s*款模型$/,
@@ -787,9 +787,24 @@ const PATTERN_RULES = [
     ja: (_, n) => `LTX-2.3 動画含む全 ${n} モデル`,
   },
   {
-    re: /^SSD 已用\s*([^\s/]+(?:\s*GB)?)\s*\/\s*剩余\s*(.+)$/,
-    en: (_, u, f) => `SSD Used ${u} / Free ${f}`,
-    ja: (_, u, f) => `SSD 使用 ${u} / 空き ${f}`,
+    re: /^SSD 已用\s*([^·/]+?)\s*[·/]\s*剩余\s*(.+)$/,
+    en: (_, u, f) => `SSD Used ${u.trim()} · Free ${f}`,
+    ja: (_, u, f) => `SSD 使用 ${u.trim()} · 空き ${f}`,
+  },
+  {
+    re: /^我\s*·\s*(.+)$/,
+    en: (_, t) => `You · ${t}`,
+    ja: (_, t) => `あなた · ${t}`,
+  },
+  {
+    re: /^(\d+)\s*款模型同题横评(.*)$/,
+    en: (_, n, rest) => `${n}-Model PK${rest.replace(/共享\s*Seed/, "Shared Seed")}`,
+    ja: (_, n, rest) => `${n}モデル比較${rest.replace(/共享\s*Seed/, "共通 Seed")}`,
+  },
+  {
+    re: /^(\d+)\/(\d+)\s*完成(.*)$/,
+    en: (_, d, t, rest) => `${d}/${t} Done${rest}`,
+    ja: (_, d, t, rest) => `${d}/${t} 完了${rest}`,
   },
   {
     re: /^SSD 可用\s*([\d.]+\s*GB)$/,

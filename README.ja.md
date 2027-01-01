@@ -25,7 +25,7 @@
 </div>
 
 <p align="center">
-  <img src="assets/screenshots/workspace-en.jpg" alt="Corse ワークスペース" width="100%" />
+  <img src="assets/screenshots/workspace-ja.jpg" alt="Corse ワークスペース" width="100%" />
 </p>
 
 ## できること
@@ -41,11 +41,11 @@
 <table>
   <tr>
     <td width="50%">
-      <img src="assets/screenshots/models-en.jpg" alt="モデルライブラリ" />
+      <img src="assets/screenshots/models-ja.jpg" alt="モデルライブラリ" />
       <p align="center"><sub>Hugging Face モデルの取得と管理</sub></p>
     </td>
     <td width="50%">
-      <img src="assets/screenshots/pk-en.jpg" alt="モデル PK" />
+      <img src="assets/screenshots/pk-ja.jpg" alt="モデル PK" />
       <p align="center"><sub>同一プロンプト・同一 Seed でのモデル比較</sub></p>
     </td>
   </tr>
