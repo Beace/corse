@@ -28,9 +28,16 @@
   <img src="assets/screenshots/workspace-zh.jpg" alt="Corse 主界面" width="100%" />
 </p>
 
+## 安装
+
+需要 Apple Silicon Mac（M1–M4，建议 16 GB 以上内存）、macOS 14+、Python 3.11+。
+
+1. 前往 [GitHub Releases](https://github.com/beace/corse/releases/latest) 下载 `Corse_*_aarch64.dmg`，拖入「应用程序」。
+2. 打开后在欢迎窗口选一个起步模型，应用会在 `~/Documents/Corse` 自动创建 Python / MLX 环境并下载权重。
+
 ## 主要功能
 
-- 打开即可拉取并运行 Hugging Face 上的 MLX 开源图像模型（`Z-Image-Turbo`、`FLUX.3`、`FLUX.2`、`Qwen-Image-2.1`、`Krea 2`），首次启动自动配置本地 Python / MLX 环境。
+- 打开即可拉取并运行 Hugging Face 上的 MLX 开源图像模型（`Z-Image-Turbo`、`FLUX.3`、`FLUX.2`、`Qwen-Image-2.1`、`Krea 2` 等），首次启动自动配置本地 Python / MLX 环境。
 - 对话式文生图与图生图修改，支持实时去噪预览和 `/` 快捷提示词模板。
 - **模型 PK**：同一提示词、同一 Seed，横排对比多个模型的出图效果。
 - 顺带支持本地视频生成（`LTX-2.3`）、原图缩放检视，以及一个可选的耗时与显存 Tracing 面板。
@@ -56,7 +63,9 @@
   <sub>首次启动引导 — 选一个起步模型，自动完成环境与权重部署</sub>
 </p>
 
-## 内置模型
+## 默认推荐模型
+
+以下为应用内置的一键推荐模型，除此之外也可以按需安装更多 Hugging Face 上的 MLX 模型。
 
 | 模型 | Hugging Face 仓库 | 量化 | 体积 |
 | :--- | :--- | :---: | :---: |
@@ -67,13 +76,6 @@
 | Qwen-Image-2.1 Turbo (7B) | [`OsaurusAI/Qwen-Image-2.1-Turbo-mflux-4bit`](https://huggingface.co/OsaurusAI/Qwen-Image-2.1-Turbo-mflux-4bit) | 4-bit MLX | 10.6 GB |
 | Krea 2 Turbo (12B) | [`mflux-community/krea-2-turbo-mflux-q4`](https://huggingface.co/mflux-community/krea-2-turbo-mflux-q4) | 4-bit MLX | 15.8 GB |
 | LTX-2.3 Distilled *（视频）* | [`dgrauet/ltx-2.3-mlx-q4`](https://huggingface.co/dgrauet/ltx-2.3-mlx-q4) | 4-bit MLX | 28.5 GB |
-
-## 安装
-
-需要 Apple Silicon Mac（M1–M4，建议 16 GB 以上内存）、macOS 14+、Python 3.11+。
-
-1. 前往 [GitHub Releases](https://github.com/beace/corse/releases/latest) 下载 `Corse_*_aarch64.dmg`，拖入「应用程序」。
-2. 打开后在欢迎窗口选一个起步模型，应用会在 `~/Documents/Corse` 自动创建 Python / MLX 环境并下载权重。
 
 ## 开源协议
 
