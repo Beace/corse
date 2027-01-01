@@ -75,19 +75,8 @@ Requires an Apple Silicon Mac (M1–M4, 16 GB+ RAM recommended), macOS 14+, and 
 1. Download `Corse_*_aarch64.dmg` from [GitHub Releases](https://github.com/beace/corse/releases/latest) and drag **Corse** to `/Applications`.
 2. Open the app and pick a starter model — Corse sets up its local Python/MLX `.venv` under `~/Documents/Corse` automatically.
 
-## Development
-
-```zsh
-git clone https://github.com/beace/corse.git
-cd corse
-
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-
-cd z-image-tauri
-npm ci
-npm run tauri dev
-```
-
 ## License
 
 [MIT](LICENSE). Model weights follow their respective licenses on Hugging Face.
+
+<sub>Want to build from source? See [DEVELOPMENT.md](DEVELOPMENT.md).</sub>

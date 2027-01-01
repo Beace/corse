@@ -75,19 +75,8 @@ Apple Silicon Mac（M1–M4、メモリ 16 GB 以上推奨）、macOS 14 以降�
 1. [GitHub Releases](https://github.com/beace/corse/releases/latest) から `Corse_*_aarch64.dmg` をダウンロードし、`/Applications` にドラッグします。
 2. アプリを開いて初期モデルを選ぶと、`~/Documents/Corse` に Python / MLX 環境とモデルが自動セットアップされます。
 
-## ソースから実行
-
-```zsh
-git clone https://github.com/beace/corse.git
-cd corse
-
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-
-cd z-image-tauri
-npm ci
-npm run tauri dev
-```
-
 ## ライセンス
 
 [MIT](LICENSE)。各モデルの重みは Hugging Face 上のライセンスに従います。
+
+<sub>ソースからのビルド・開発手順は [DEVELOPMENT.md](DEVELOPMENT.md) をご覧ください。</sub>

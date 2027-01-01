@@ -75,19 +75,8 @@
 1. 前往 [GitHub Releases](https://github.com/beace/corse/releases/latest) 下载 `Corse_*_aarch64.dmg`，拖入「应用程序」。
 2. 打开后在欢迎窗口选一个起步模型，应用会在 `~/Documents/Corse` 自动创建 Python / MLX 环境并下载权重。
 
-## 本地开发
-
-```zsh
-git clone https://github.com/beace/corse.git
-cd corse
-
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-
-cd z-image-tauri
-npm ci
-npm run tauri dev
-```
-
 ## 开源协议
 
 [MIT](LICENSE)。各模型权重遵循其在 Hugging Face 上的原始许可协议。
+
+<sub>如需本地开发或从源码构建，请见 [DEVELOPMENT.md](DEVELOPMENT.md)。</sub>
