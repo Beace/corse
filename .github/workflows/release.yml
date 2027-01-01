@@ -1,0 +1,82 @@
+name: Release macOS (Apple Silicon)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (e.g. v1.0.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  release-macos:
+    name: Build & Publish Corse (aarch64-apple-darwin)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: z-image-tauri/package-lock.json
+
+      - name: Setup Rust stable (Apple Silicon)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: z-image-tauri/src-tauri -> target
+
+      - name: Install frontend dependencies
+        working-directory: z-image-tauri
+        run: npm ci
+
+      - name: Resolve release tag
+        id: meta
+        run: |
+          if [ -n "${{ inputs.tag }}" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            VER=$(node -p "require('./z-image-tauri/package.json').version")
+            echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Tauri app, DMG & Updater Artifacts
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
+        with:
+          projectPath: z-image-tauri
+          tagName: ${{ steps.meta.outputs.tag }}
+          releaseName: "Corse ${{ steps.meta.outputs.tag }}"
+          releaseBody: |
+            ## Corse ${{ steps.meta.outputs.tag }} (macOS Apple Silicon)
+
+            - **One-Click Local MLX Studio**: Z-Image-Turbo (4-bit / 8-bit), FLUX.3 Klein, FLUX.2 Klein, Qwen-Image-2.1, Krea 2 Turbo & LTX-2.3 Audio-Video
+            - **Real-Time TRACING**: Per-step latent denoise preview, TTFT, token speed, peak unified memory & `.trace.jsonl` waterfall
+            - **Multi-Model PK**: Shared-seed serial benchmarking on unified memory with Lightbox gallery comparison
+            - **Trilingual UI**: 简体中文 · English · 日本語 (auto-detected & live switchable)
+            - **Auto-Updater**: Built-in Ed25519-signed updates via GitHub Releases (`latest.json`)
+
+            > Download `Corse_*.dmg` below to install on Apple Silicon Mac (macOS 14+).
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true
+          args: --target aarch64-apple-darwin

@@ -1,0 +1,41 @@
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Local runtime virtualenvs, models, generated outputs & built desktop bundles
+.venv/
+.venv-video/
+models/
+outputs/
+Corse.app/
+ltx-2-mlx/
+promo/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Local helper scripts & machine-specific workspace notes
+AGENTS.md
+webui.py
+start_webui.sh
+generate.sh
+
+# Frontend & Rust build outputs
+z-image-tauri/node_modules/
+z-image-tauri/dist/
+z-image-tauri/src-tauri/target/
+z-image-tauri/src-tauri/gen/schemas/
+
+# Local signing configs, private keys & secrets (NEVER commit)
+z-image-tauri/src-tauri/tauri.local.conf.json
+*.key
+*.key.pub
+*.p12
+*.pem
+.env
+.env.*

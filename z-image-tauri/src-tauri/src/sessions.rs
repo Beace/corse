@@ -1,0 +1,431 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArenaModelResult {
+    pub model_id: String,
+    #[serde(default)]
+    pub model_name: Option<String>,
+    #[serde(default)]
+    pub status: String, // "queued" | "running" | "done" | "failed" | "cancelled" | "interrupted"
+    #[serde(default)]
+    pub image_path: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub steps: Option<u32>,
+    #[serde(default)]
+    pub seed: Option<i64>,
+    #[serde(default)]
+    pub elapsed_sec: Option<f64>,
+    #[serde(default)]
+    pub ttft_ms: Option<f64>,
+    #[serde(default)]
+    pub peak_mem_gb: Option<f64>,
+    #[serde(default)]
+    pub active_mem_gb: Option<f64>,
+    #[serde(default)]
+    pub file_size_mb: Option<f64>,
+    #[serde(default)]
+    pub has_trace: bool,
+    #[serde(default)]
+    pub stopped_percent: Option<u32>,
+    #[serde(default)]
+    pub badge_text: Option<String>,
+    #[serde(default)]
+    pub partial_preview_b64: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: String,
+    pub role: String, // "user" | "assistant"
+    pub prompt: String,
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub kind: Option<String>, // None | "single" | "arena"
+    #[serde(default)]
+    pub arena_models: Option<Vec<String>>,
+    #[serde(default)]
+    pub arena_results: Option<Vec<ArenaModelResult>>,
+    #[serde(default)]
+    pub ref_image: Option<String>,
+    #[serde(default)]
+    pub ref_strength: Option<f64>,
+    #[serde(default)]
+    pub image_path: Option<String>,
+    #[serde(default)]
+    pub filename: Option<String>,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub steps: Option<u32>,
+    #[serde(default)]
+    pub seed: Option<i64>,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub model_name: Option<String>,
+    #[serde(default)]
+    pub quantize: Option<u32>,
+    #[serde(default)]
+    pub elapsed_sec: Option<f64>,
+    #[serde(default)]
+    pub ttft_ms: Option<f64>,
+    #[serde(default)]
+    pub token_count: Option<u32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub token_speed_tps: Option<f64>,
+    #[serde(default)]
+    pub active_mem_gb: Option<f64>,
+    #[serde(default)]
+    pub peak_mem_gb: Option<f64>,
+    #[serde(default)]
+    pub file_size_mb: Option<f64>,
+    #[serde(default)]
+    pub has_trace: bool,
+    #[serde(default)]
+    pub status: Option<String>, // "generating" | "interrupted" | "cancelled" | "error" | "done"
+    #[serde(default)]
+    pub stopped_step: Option<u32>,
+    #[serde(default)]
+    pub stopped_percent: Option<u32>,
+    #[serde(default)]
+    pub badge_text: Option<String>,
+    #[serde(default)]
+    pub partial_preview_b64: Option<String>,
+    #[serde(default)]
+    pub partial_trace_path: Option<String>,
+    #[serde(default)]
+    pub effective_prompt: Option<String>,
+    #[serde(default)]
+    pub context_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatSession {
+    pub id: String,
+    pub title: String,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub session_kind: Option<String>, // None | "chat" | "arena"
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub archived_at_ms: Option<u64>,
+}
+
+pub struct SessionStore {
+    outputs_dir: PathBuf,
+    store_file: PathBuf,
+}
+
+impl SessionStore {
+    pub fn new(outputs_dir: PathBuf) -> Self {
+        let store_file = outputs_dir.join("sessions.json");
+        Self {
+            outputs_dir,
+            store_file,
+        }
+    }
+
+    pub fn load_or_migrate(&self) -> Vec<ChatSession> {
+        if self.store_file.is_file() {
+            if let Ok(raw) = fs::read_to_string(&self.store_file) {
+                if let Ok(mut sessions) = serde_json::from_str::<Vec<ChatSession>>(&raw) {
+                    // Refresh has_trace for both single-model and multi-model PK messages
+                    for s in &mut sessions {
+                        for m in &mut s.messages {
+                            if let Some(ref p) = m.image_path {
+                                m.has_trace = self.trace_path_for(Path::new(p)).is_file();
+                            }
+                            if let Some(ref mut results) = m.arena_results {
+                                for item in results.iter_mut() {
+                                    if let Some(ref p) = item.image_path {
+                                        item.has_trace = self.trace_path_for(Path::new(p)).is_file();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    sessions.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+                    return sessions;
+                }
+            }
+        }
+
+        let migrated = self.migrate_existing_outputs();
+        if !migrated.is_empty() {
+            let _ = self.save(&migrated);
+        }
+        migrated
+    }
+
+    pub fn save(&self, sessions: &[ChatSession]) -> Result<(), String> {
+        let _ = fs::create_dir_all(&self.outputs_dir);
+        let tmp = self.outputs_dir.join("sessions.json.tmp");
+        let serialized = serde_json::to_string_pretty(sessions)
+            .map_err(|e| format!("序列化会话失败: {}", e))?;
+        fs::write(&tmp, serialized).map_err(|e| format!("写入会话临时文件失败: {}", e))?;
+        fs::rename(&tmp, &self.store_file).map_err(|e| format!("保存会话文件失败: {}", e))
+    }
+
+    pub fn trace_path_for(&self, image_path: &Path) -> PathBuf {
+        let stem = image_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("trace");
+        self.outputs_dir
+            .join("traces")
+            .join(format!("{}.trace.jsonl", stem))
+    }
+
+    fn migrate_existing_outputs(&self) -> Vec<ChatSession> {
+        let Ok(rd) = fs::read_dir(&self.outputs_dir) else {
+            return Vec::new();
+        };
+
+        let mut files: Vec<(u64, PathBuf, u64)> = Vec::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ext != "png" && ext != "jpg" && ext != "jpeg" && ext != "webp" {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let ts = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or_else(now_ms);
+            files.push((ts, path, meta.len()));
+        }
+
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let mut sessions = Vec::new();
+        for (idx, (ts, path, byte_len)) in files.into_iter().enumerate() {
+            let filename = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("image.png")
+                .to_string();
+            let (width, height) = read_png_dimensions(&path).unwrap_or((1024, 1024));
+            let file_size_mb = ((byte_len as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0;
+            let trace_path = self.trace_path_for(&path);
+            let has_trace = trace_path.is_file();
+
+            let mut prompt = format!("历史生成作品 · {}", filename);
+            let mut seed = extract_seed_from_filename(&filename);
+            let mut steps = Some(9u32);
+            let mut quantize = Some(4u32);
+            let mut elapsed_sec = None;
+            let mut peak_mem_gb = None;
+            let mut active_mem_gb = None;
+            let mut token_count = None;
+            let max_tokens = Some(512u32);
+            let mut token_speed_tps = None;
+            let mut ttft_ms = None;
+            let mut ref_image = None;
+            let mut ref_strength = None;
+
+            if has_trace {
+                if let Ok(raw) = fs::read_to_string(&trace_path) {
+                    if let Some(first_line) = raw.lines().next() {
+                        if let Ok(val) = serde_json::from_str::<Value>(first_line) {
+                            if let Some(meta) = val.get("meta") {
+                                if let Some(p) = meta.get("prompt").and_then(|v| v.as_str()) {
+                                    if !p.trim().is_empty() {
+                                        prompt = p.trim().to_string();
+                                    }
+                                }
+                                if let Some(q) = meta.get("quantize_bits").and_then(|v| v.as_u64()) {
+                                    quantize = Some(q as u32);
+                                }
+                                if let Some(r) = meta.get("ref_image").and_then(|v| v.as_str()) {
+                                    if Path::new(r).is_file() {
+                                        ref_image = Some(r.to_string());
+                                    }
+                                }
+                                ref_strength = meta.get("ref_strength").and_then(|v| v.as_f64());
+                            }
+                            if let Some(sum) = val.get("summary") {
+                                if let Some(s) = sum.get("seed").and_then(|v| v.as_i64()) {
+                                    seed = Some(s);
+                                }
+                                if let Some(st) = sum.get("steps").and_then(|v| v.as_u64()) {
+                                    steps = Some(st as u32);
+                                }
+                                elapsed_sec = sum.get("elapsed_sec").and_then(|v| v.as_f64());
+                                peak_mem_gb = sum.get("peak_mem_gb").and_then(|v| v.as_f64());
+                                active_mem_gb = sum.get("active_mem_gb").and_then(|v| v.as_f64());
+                                token_count = sum
+                                    .get("token_count")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|n| n as u32);
+                                token_speed_tps =
+                                    sum.get("token_speed_tps").and_then(|v| v.as_f64());
+                                ttft_ms = sum.get("ttft_ms").and_then(|v| v.as_f64());
+                            }
+                        }
+                    }
+                }
+            }
+
+            let title = summarize_title(&prompt, &filename);
+            let sid = format!("sess_mig_{}_{}", ts, idx);
+
+            let user_msg = ChatMessage {
+                id: format!("msg_u_{}", idx),
+                role: "user".to_string(),
+                prompt: prompt.clone(),
+                created_at_ms: ts.saturating_sub(1000),
+                kind: None,
+                arena_models: None,
+                arena_results: None,
+                ref_image: ref_image.clone(),
+                ref_strength,
+                image_path: None,
+                filename: None,
+                width: None,
+                height: None,
+                steps: None,
+                seed: None,
+                model_id: None,
+                model_name: None,
+                quantize: None,
+                elapsed_sec: None,
+                ttft_ms: None,
+                token_count: None,
+                max_tokens: None,
+                token_speed_tps: None,
+                active_mem_gb: None,
+                peak_mem_gb: None,
+                file_size_mb: None,
+                has_trace: false,
+                status: None,
+                stopped_step: None,
+                stopped_percent: None,
+                badge_text: None,
+                partial_preview_b64: None,
+                partial_trace_path: None,
+                effective_prompt: None,
+                context_mode: None,
+            };
+
+            let assistant_msg = ChatMessage {
+                id: format!("msg_a_{}", idx),
+                role: "assistant".to_string(),
+                prompt,
+                created_at_ms: ts,
+                kind: None,
+                arena_models: None,
+                arena_results: None,
+                ref_image,
+                ref_strength,
+                image_path: Some(path.to_string_lossy().to_string()),
+                filename: Some(filename),
+                width: Some(width),
+                height: Some(height),
+                steps,
+                seed,
+                model_id: None,
+                model_name: None,
+                quantize,
+                elapsed_sec,
+                ttft_ms,
+                token_count,
+                max_tokens,
+                token_speed_tps,
+                active_mem_gb,
+                peak_mem_gb,
+                file_size_mb: Some(file_size_mb),
+                has_trace,
+                status: Some("done".to_string()),
+                stopped_step: None,
+                stopped_percent: None,
+                badge_text: None,
+                partial_preview_b64: None,
+                partial_trace_path: None,
+                effective_prompt: None,
+                context_mode: None,
+            };
+
+            sessions.push(ChatSession {
+                id: sid,
+                title,
+                created_at_ms: ts,
+                updated_at_ms: ts,
+                messages: vec![user_msg, assistant_msg],
+                session_kind: None,
+                archived: false,
+                archived_at_ms: None,
+            });
+        }
+
+        sessions
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn summarize_title(prompt: &str, fallback: &str) -> String {
+    let cleaned = prompt
+        .replace('\n', " ")
+        .trim()
+        .to_string();
+    if cleaned.starts_with("历史生成作品") || cleaned.is_empty() {
+        return fallback.trim_end_matches(".png").to_string();
+    }
+    let chars: Vec<char> = cleaned.chars().collect();
+    if chars.len() <= 14 {
+        cleaned
+    } else {
+        chars[..14].iter().collect::<String>() + "…"
+    }
+}
+
+pub fn read_png_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let mut f = File::open(path).ok()?;
+    let mut header = [0u8; 24];
+    f.read_exact(&mut header).ok()?;
+    if &header[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let w = u32::from_be_bytes([header[16], header[17], header[18], header[19]]);
+    let h = u32::from_be_bytes([header[20], header[21], header[22], header[23]]);
+    Some((w, h))
+}
+
+pub fn extract_seed_from_filename(name: &str) -> Option<i64> {
+    let idx = name.find("_seed")?;
+    let rest = &name[idx + 5..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<i64>().ok()
+}

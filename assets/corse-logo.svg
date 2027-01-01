@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="corseBg" x1="24" y1="16" x2="232" y2="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22242C"/>
+      <stop offset="52%" stop-color="#14151A"/>
+      <stop offset="100%" stop-color="#0B0B0E"/>
+    </linearGradient>
+    <linearGradient id="corseRed1" x1="76" y1="68" x2="156" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF3B30"/>
+      <stop offset="48%" stop-color="#CC0000"/>
+      <stop offset="100%" stop-color="#990000"/>
+    </linearGradient>
+    <linearGradient id="corseRed2" x1="136" y1="112" x2="196" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF6961"/>
+      <stop offset="100%" stop-color="#CC0000"/>
+    </linearGradient>
+    <radialGradient id="corseGlow" cx="50%" cy="10%" r="72%">
+      <stop offset="0%" stop-color="#CC0000" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#CC0000" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#corseBg)"/>
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#corseGlow)"/>
+  <rect x="10" y="10" width="236" height="236" rx="54" stroke="#FFFFFF" stroke-opacity="0.11" stroke-width="2.5"/>
+  <path d="M68 184L142 72H176L102 184H68Z" fill="url(#corseRed1)"/>
+  <path d="M134 184L177 118H201L158 184H134Z" fill="url(#corseRed2)" opacity="0.78"/>
+</svg>

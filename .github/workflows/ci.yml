@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-workers:
+    name: Python Workers Syntax Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Compile-check Python workers
+        run: |
+          python3 -m py_compile \
+            mlx_worker.py \
+            model_registry.py \
+            model_downloader.py \
+            title_worker.py \
+            video_worker.py
+          test -f requirements.txt
+
+  macos-desktop:
+    name: macOS Apple Silicon (Frontend + Rust)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: z-image-tauri/package-lock.json
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: z-image-tauri/src-tauri -> target
+
+      - name: Install frontend dependencies & build Vite bundle
+        working-directory: z-image-tauri
+        run: |
+          npm ci
+          npm run build
+
+      - name: Rust check & unit tests
+        working-directory: z-image-tauri/src-tauri
+        run: |
+          cargo check --all-targets
+          cargo test
