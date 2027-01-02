@@ -33,7 +33,7 @@
 需要 Apple Silicon Mac（M1–M4，建议 16 GB 以上内存）、macOS 14+、Python 3.11+。
 
 1. 前往 [GitHub Releases](https://github.com/beace/corse/releases/latest) 下载 `Corse_*_aarch64.dmg`，拖入「应用程序」。
-2. 打开后在欢迎窗口选一个起步模型，应用会在 `~/Documents/Corse` 自动创建 Python / MLX 环境并下载权重。
+2. 打开后在欢迎窗口选一个起步模型，应用会在 `~/.corse` 自动创建 Python / MLX 环境并下载权重。
 
 ## 主要功能
 

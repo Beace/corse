@@ -20,7 +20,7 @@ function escapeHtml(str) {
 }
 
 function shortenPath(p) {
-  if (!p) return "~/Documents/Corse/models";
+  if (!p) return "~/.corse/models";
   return String(p).replace(/^\/Users\/[^/]+/, "~");
 }
 

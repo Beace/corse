@@ -19,11 +19,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
-if str(BASE_DIR) not in sys.path:
-    sys.path.insert(0, str(BASE_DIR))
+CODE_DIR = Path(__file__).resolve().parent
+if str(CODE_DIR) not in sys.path:
+    sys.path.insert(0, str(CODE_DIR))
 
 from model_registry import (  # noqa: E402
+    DATA_DIR,
     MODELS_DIR,
     TRACES_DIR,
     VIDEOS_DIR,
@@ -32,7 +33,20 @@ from model_registry import (  # noqa: E402
     is_model_installed,
 )
 
-LTX_CLI = BASE_DIR / ".venv-video/bin/ltx-2-mlx"
+
+def _resolve_ltx_cmd() -> list[str] | None:
+    """
+    优先从 CORSE_HOME (DATA_DIR) 下的 .venv-video 或 .venv 查找 ltx-2-mlx，
+    并显式用对应虚拟环境的 python3 解释器驱动入口脚本，避免目录迁移后硬编码 shebang 失效。
+    """
+    for venv_name in (".venv-video", ".venv"):
+        py_bin = DATA_DIR / venv_name / "bin" / "python3"
+        cli_bin = DATA_DIR / venv_name / "bin" / "ltx-2-mlx"
+        if py_bin.is_file() and cli_bin.is_file():
+            return [str(py_bin), str(cli_bin)]
+        if cli_bin.is_file():
+            return [str(cli_bin)]
+    return None
 
 
 def emit(payload: dict) -> None:
@@ -121,8 +135,20 @@ def main() -> None:
     step_dir_obj = tempfile.TemporaryDirectory(prefix="ltx_steps_")
     step_dir = Path(step_dir_obj.name)
 
+    ltx_cmd = _resolve_ltx_cmd()
+    if not ltx_cmd:
+        step_dir_obj.cleanup()
+        emit(
+            {
+                "type": "video_error",
+                "req_id": req_id,
+                "message": f"未检测到 ltx-2-mlx 视频推理环境 ({DATA_DIR / '.venv-video'})",
+            }
+        )
+        sys.exit(1)
+
     args = [
-        str(LTX_CLI),
+        *ltx_cmd,
         "generate",
         "--prompt",
         prompt,

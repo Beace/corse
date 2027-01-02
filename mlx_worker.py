@@ -26,9 +26,9 @@ _IPC_FD = os.dup(1)
 os.dup2(2, 1)
 _IPC_OUT = os.fdopen(_IPC_FD, "w", buffering=1, encoding="utf-8")
 
-BASE_DIR = Path(__file__).resolve().parent
-if str(BASE_DIR) not in sys.path:
-    sys.path.insert(0, str(BASE_DIR))
+CODE_DIR = Path(__file__).resolve().parent
+if str(CODE_DIR) not in sys.path:
+    sys.path.insert(0, str(CODE_DIR))
 
 from model_registry import (  # noqa: E402
     CATALOG_BY_ID,

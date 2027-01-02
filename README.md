@@ -33,7 +33,7 @@
 Requires an Apple Silicon Mac (M1–M4, 16 GB+ RAM recommended), macOS 14+, and Python 3.11+.
 
 1. Download `Corse_*_aarch64.dmg` from [GitHub Releases](https://github.com/beace/corse/releases/latest) and drag **Corse** to `/Applications`.
-2. Open the app and pick a starter model — Corse sets up its local Python/MLX `.venv` under `~/Documents/Corse` automatically.
+2. Open the app and pick a starter model — Corse sets up its local Python/MLX `.venv` and model cache under `~/.corse` automatically.
 
 ## What it does
 

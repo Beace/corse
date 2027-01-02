@@ -3,13 +3,38 @@
 统一多模型注册表与本机状态检测（单机版，默认优先 ModelScope 魔搭社区高速源）
 """
 
+import os
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
-MODELS_DIR = BASE_DIR / "models"
+CODE_DIR = Path(__file__).resolve().parent
+
+
+def resolve_data_dir() -> Path:
+    """
+    解析 Corse 运行时数据与模型存储根目录 (CORSE_HOME)：
+    - 最高优先级：环境变量 CORSE_HOME（兼容旧版 CORSE_ROOT / ZIMAGE_ROOT）
+    - 开发态直接运行仓库脚本（存在 .git）：<repo>/.corse-dev
+    - Release 正式版默认：~/.corse
+    """
+    env_home = (
+        os.environ.get("CORSE_HOME")
+        or os.environ.get("CORSE_ROOT")
+        or os.environ.get("ZIMAGE_ROOT")
+        or ""
+    ).strip()
+    if env_home:
+        return Path(env_home).expanduser().resolve()
+    if (CODE_DIR / ".git").exists():
+        return (CODE_DIR / ".corse-dev").resolve()
+    return (Path.home() / ".corse").resolve()
+
+
+DATA_DIR = resolve_data_dir()
+BASE_DIR = DATA_DIR  # 兼容旧引用别名
+MODELS_DIR = DATA_DIR / "models"
 LOCAL_MODELS_DIR = MODELS_DIR / "local"
 HF_HUB_DIR = MODELS_DIR / "hub"
-OUTPUTS_DIR = BASE_DIR / "outputs"
+OUTPUTS_DIR = DATA_DIR / "outputs"
 TRACES_DIR = OUTPUTS_DIR / "traces"
 VIDEOS_DIR = OUTPUTS_DIR / "videos"
 

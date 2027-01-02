@@ -33,7 +33,7 @@
 Apple Silicon Mac（M1–M4、メモリ 16 GB 以上推奨）、macOS 14 以降、Python 3.11 以降が必要です。
 
 1. [GitHub Releases](https://github.com/beace/corse/releases/latest) から `Corse_*_aarch64.dmg` をダウンロードし、`/Applications` にドラッグします。
-2. アプリを開いて初期モデルを選ぶと、`~/Documents/Corse` に Python / MLX 環境とモデルが自動セットアップされます。
+2. アプリを開いて初期モデルを選ぶと、`~/.corse` に Python / MLX 環境とモデルが自動セットアップされます。
 
 ## できること
 

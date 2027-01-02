@@ -7,6 +7,9 @@ Thumbs.db
 .idea/
 
 # Local runtime virtualenvs, models, generated outputs & built desktop bundles
+# Dev builds default to <.corse-dev/>; Release builds use <~/.corse/>
+.corse-dev/
+.corse/
 .venv/
 .venv-video/
 models/

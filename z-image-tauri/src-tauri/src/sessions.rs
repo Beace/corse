@@ -155,20 +155,79 @@ impl SessionStore {
         }
     }
 
+    /// 若 sessions.json 从旧目录（如仓库顶层 outputs/ 或旧版 ~/Documents/Corse/outputs/）迁移至当前 outputs_dir，
+    /// 自动将其中指向旧 outputs 子树的图片、视频、参考图与 Trace 绝对路径重定基到当前 outputs_dir。
+    fn rebase_moved_output_path(&self, slot: &mut Option<String>) -> bool {
+        let Some(current) = slot.as_deref() else {
+            return false;
+        };
+        if current.is_empty() {
+            return false;
+        }
+        let cur_path = Path::new(current);
+        if cur_path.starts_with(&self.outputs_dir) && cur_path.is_file() {
+            return false;
+        }
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(idx) = current.rfind("/outputs/") {
+            let rel = &current[idx + "/outputs/".len()..];
+            if !rel.is_empty() && !rel.contains("..") {
+                candidates.push(self.outputs_dir.join(rel));
+            }
+        }
+        if !cur_path.is_file() {
+            if let Some(fname) = cur_path.file_name() {
+                candidates.push(self.outputs_dir.join(fname));
+                candidates.push(self.outputs_dir.join("videos").join(fname));
+                candidates.push(self.outputs_dir.join("refs").join(fname));
+                candidates.push(self.outputs_dir.join("traces").join(fname));
+            }
+        }
+
+        for cand in candidates {
+            if cand.is_file() {
+                let next_str = cand.to_string_lossy().to_string();
+                if next_str != current {
+                    *slot = Some(next_str);
+                    return true;
+                }
+                break;
+            }
+        }
+        false
+    }
+
     pub fn load_or_migrate(&self) -> Vec<ChatSession> {
+        let mut rebased_any = false;
         let mut sessions = if self.store_file.is_file() {
             fs::read_to_string(&self.store_file)
                 .ok()
                 .and_then(|raw| serde_json::from_str::<Vec<ChatSession>>(&raw).ok())
                 .map(|mut loaded| {
-                    // Refresh has_trace for both single-model and multi-model PK messages
+                    // Rebase migrated paths & refresh has_trace for single-model and multi-model PK messages
                     for s in &mut loaded {
                         for m in &mut s.messages {
+                            if self.rebase_moved_output_path(&mut m.image_path) {
+                                rebased_any = true;
+                            }
+                            if self.rebase_moved_output_path(&mut m.video_path) {
+                                rebased_any = true;
+                            }
+                            if self.rebase_moved_output_path(&mut m.ref_image) {
+                                rebased_any = true;
+                            }
+                            if self.rebase_moved_output_path(&mut m.partial_trace_path) {
+                                rebased_any = true;
+                            }
                             if let Some(ref p) = m.image_path {
                                 m.has_trace = self.trace_path_for(Path::new(p)).is_file();
                             }
                             if let Some(ref mut results) = m.arena_results {
                                 for item in results.iter_mut() {
+                                    if self.rebase_moved_output_path(&mut item.image_path) {
+                                        rebased_any = true;
+                                    }
                                     if let Some(ref p) = item.image_path {
                                         item.has_trace =
                                             self.trace_path_for(Path::new(p)).is_file();
@@ -184,7 +243,7 @@ impl SessionStore {
             self.migrate_existing_outputs()
         };
 
-        let mut dirty = !self.store_file.is_file() && !sessions.is_empty();
+        let mut dirty = rebased_any || (!self.store_file.is_file() && !sessions.is_empty());
         if self.migrate_orphan_videos(&mut sessions) {
             dirty = true;
         }
@@ -690,5 +749,80 @@ mod tests {
         assert!(reloaded.is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn moved_outputs_directory_rebases_session_paths_automatically() {
+        let new_outputs = std::env::temp_dir().join(format!("corse_rebase_{}", now_ms()));
+        let vids = new_outputs.join("videos");
+        let refs = new_outputs.join("refs");
+        let traces = new_outputs.join("traces");
+        fs::create_dir_all(&vids).unwrap();
+        fs::create_dir_all(&refs).unwrap();
+        fs::create_dir_all(&traces).unwrap();
+
+        let img_file = new_outputs.join("corse_20270102_seed42.png");
+        let pk_file = new_outputs.join("flux3_20270102_seed42.png");
+        let vid_file = vids.join("ltx23_20270102_seed99.mp4");
+        let ref_file = refs.join("paste_123_1.png");
+        let trace_file = traces.join("corse_20270102_seed42.trace.jsonl");
+        for f in [&img_file, &pk_file, &vid_file, &ref_file, &trace_file] {
+            fs::write(f, b"stub").unwrap();
+        }
+
+        let old_json = serde_json::json!([
+            {
+                "id": "sess_1",
+                "title": "迁移测试",
+                "created_at_ms": 1000,
+                "updated_at_ms": 2000,
+                "messages": [
+                    {
+                        "id": "m1",
+                        "role": "assistant",
+                        "prompt": "test",
+                        "created_at_ms": 1500,
+                        "image_path": "/Users/someone/Documents/Corse/outputs/corse_20270102_seed42.png",
+                        "ref_image": "/Users/someone/Documents/Corse/outputs/refs/paste_123_1.png",
+                        "video_path": "/Users/someone/Documents/local-llm/outputs/videos/ltx23_20270102_seed99.mp4",
+                        "arena_results": [
+                            {
+                                "model_id": "flux3-image-klein",
+                                "status": "done",
+                                "image_path": "/Users/someone/Documents/local-llm/outputs/flux3_20270102_seed42.png"
+                            }
+                        ]
+                    }
+                ]
+            }
+        ]);
+        fs::write(
+            new_outputs.join("sessions.json"),
+            serde_json::to_string_pretty(&old_json).unwrap(),
+        )
+        .unwrap();
+
+        let store = SessionStore::new(new_outputs.clone());
+        let loaded = store.load_or_migrate();
+        let m = &loaded[0].messages[0];
+        assert_eq!(
+            m.image_path.as_deref(),
+            Some(img_file.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            m.ref_image.as_deref(),
+            Some(ref_file.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            m.video_path.as_deref(),
+            Some(vid_file.to_string_lossy().as_ref())
+        );
+        assert!(m.has_trace);
+        assert_eq!(
+            m.arena_results.as_ref().unwrap()[0].image_path.as_deref(),
+            Some(pk_file.to_string_lossy().as_ref())
+        );
+
+        let _ = fs::remove_dir_all(&new_outputs);
     }
 }

@@ -14,23 +14,29 @@
 git clone https://github.com/Beace/corse.git
 cd corse
 
-# 1. Local Python / MLX environment
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
+# 1. (Optional) Pre-create dev Python / MLX environment under .corse-dev/
+#    Note: the first-run Welcome screen can also create this automatically.
+mkdir -p .corse-dev
+python3 -m venv .corse-dev/.venv
+.corse-dev/.venv/bin/pip install -r requirements.txt
 
 # 2. Frontend dependencies
 cd z-image-tauri
 npm ci
 ```
 
-## Run Locally
+## Run Locally & Storage Directories
 
 ```zsh
 cd z-image-tauri
 npm run tauri dev
 ```
 
-By default, Corse looks for models and outputs in the repository root when `mlx_worker.py` is present next to the project, or falls back to `~/Documents/Corse`. Override with `CORSE_ROOT=/path/to/workspace`.
+Corse strictly separates **Python worker scripts** from **runtime data & model weights** (`CORSE_HOME`):
+
+- **Development builds (`npm run tauri dev` / `debug`)**: runs `*.py` workers directly from the repository root and stores `.venv/`, `models/`, and `outputs/` inside gitignored `<repo>/.corse-dev/`.
+- **Release builds (`Corse.app`)**: runs bundled workers from `Corse.app/Contents/Resources/workers/` and stores `.venv/`, `models/`, and `outputs/` under `~/.corse/`.
+- **Custom override**: set `CORSE_HOME=/custom/path` to override the data & models directory in either mode.
 
 ## Build `.app` / `.dmg`
 

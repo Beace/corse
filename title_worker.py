@@ -11,8 +11,11 @@ import sys
 import time
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
-MODELS_DIR = BASE_DIR / "models"
+CODE_DIR = Path(__file__).resolve().parent
+if str(CODE_DIR) not in sys.path:
+    sys.path.insert(0, str(CODE_DIR))
+
+from model_registry import MODELS_DIR  # noqa: E402
 
 
 def _find_q4_snapshot() -> Path | None:

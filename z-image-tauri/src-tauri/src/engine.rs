@@ -11,35 +11,82 @@ use std::thread;
 use std::time::SystemTime;
 use tauri::{AppHandle, Emitter, Manager};
 
-fn default_portable_workspace() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        let docs = PathBuf::from(&home).join("Documents").join("Corse");
-        return docs;
+fn expand_tilde(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
     }
-    PathBuf::from(".").join("corse-workspace")
+    PathBuf::from(trimmed)
 }
 
-fn provision_bundled_workers(app_handle: &AppHandle, target_root: &Path) {
-    let Ok(res_dir) = app_handle.path().resource_dir() else {
+fn default_release_data_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home).join(".corse");
+        }
+    }
+    PathBuf::from(".corse")
+}
+
+/// 定位开发仓库根目录（需同时包含 .git 与 mlx_worker.py），用于 Dev 模式下读取实时 Python 脚本并将数据隔离在 <repo>/.corse-dev。
+fn find_dev_repo_root() -> Option<PathBuf> {
+    let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if let Some(repo) = manifest_root.parent().and_then(|p| p.parent()) {
+        if repo.join(".git").exists() && repo.join("mlx_worker.py").is_file() {
+            return Some(repo.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur: Option<&Path> = Some(cwd.as_path());
+        for _ in 0..5 {
+            if let Some(dir) = cur {
+                if dir.join(".git").exists() && dir.join("mlx_worker.py").is_file() {
+                    return Some(dir.to_path_buf());
+                }
+                cur = dir.parent();
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent();
+        for _ in 0..8 {
+            if let Some(dir) = cur {
+                if dir.join(".git").exists() && dir.join("mlx_worker.py").is_file() {
+                    return Some(dir.to_path_buf());
+                }
+                cur = dir.parent();
+            }
+        }
+    }
+    None
+}
+
+/// 兼容老版本 Release 用户：若 ~/.corse 尚未初始化而旧版 ~/Documents/Corse 已存在模型或历史数据，自动无感迁入 ~/.corse。
+fn migrate_legacy_documents_dir_if_needed(target_home: &Path) {
+    let Ok(home) = std::env::var("HOME") else {
         return;
     };
-    let workers_src = res_dir.join("workers");
-    if !workers_src.is_dir() {
+    let legacy_docs = PathBuf::from(&home).join("Documents").join("Corse");
+    if !legacy_docs.is_dir() || legacy_docs == target_home {
         return;
     }
-    let _ = fs::create_dir_all(target_root);
-    for file in [
-        "mlx_worker.py",
-        "model_registry.py",
-        "model_downloader.py",
-        "title_worker.py",
-        "video_worker.py",
-        "requirements.txt",
-    ] {
-        let src = workers_src.join(file);
-        let dst = target_root.join(file);
-        if src.is_file() && !dst.is_file() {
-            let _ = fs::copy(&src, &dst);
+    let target_has_data = target_home.join("models").exists()
+        || target_home.join("outputs").join("sessions.json").exists();
+    if target_has_data {
+        return;
+    }
+    let _ = fs::create_dir_all(target_home);
+    for sub in ["models", "outputs", ".venv", ".venv-video"] {
+        let src = legacy_docs.join(sub);
+        let dst = target_home.join(sub);
+        if src.exists() && !dst.exists() {
+            let _ = fs::rename(&src, &dst);
         }
     }
 }
@@ -150,6 +197,9 @@ fn scan_historical_cache_stats(traces_dir: &Path) -> CacheStats {
 #[derive(Debug, Clone, Serialize)]
 pub struct AppInfo {
     pub root_dir: String,
+    pub data_dir: String,
+    pub workers_dir: String,
+    pub storage_mode: String,
     pub models_dir: String,
     pub outputs_dir: String,
     pub videos_dir: String,
@@ -258,7 +308,9 @@ pub struct VideoParams {
 }
 
 pub struct MlxEngine {
-    pub root_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub workers_dir: PathBuf,
+    pub storage_mode: &'static str,
     pub models_dir: PathBuf,
     pub outputs_dir: PathBuf,
     pub videos_dir: PathBuf,
@@ -280,53 +332,78 @@ pub struct MlxEngine {
 }
 
 impl MlxEngine {
-    pub fn resolve_root_dir(app_handle: &AppHandle) -> PathBuf {
-        if let Ok(env_root) = std::env::var("CORSE_ROOT") {
-            let p = PathBuf::from(env_root);
+    /// 解析只读 Python Worker 脚本目录 (`mlx_worker.py` / `requirements.txt` 等)：
+    /// - Dev 模式 (`debug_assertions`) 优先读取仓库根目录，方便开发实时调试；
+    /// - Release 模式优先读取 `Corse.app/Contents/Resources/workers`，确保每次升级客户端立即使用最新脚本，绝不将代码混入用户数据目录。
+    pub fn resolve_workers_dir(app_handle: &AppHandle) -> PathBuf {
+        if let Ok(env_w) = std::env::var("CORSE_WORKERS_DIR") {
+            let p = expand_tilde(&env_w);
             if p.join("mlx_worker.py").is_file() {
                 return p;
             }
         }
-        if let Ok(env_root) = std::env::var("ZIMAGE_ROOT") {
-            let p = PathBuf::from(env_root);
-            if p.join("mlx_worker.py").is_file() {
-                return p;
+
+        let bundled_workers = app_handle
+            .path()
+            .resource_dir()
+            .ok()
+            .map(|d| d.join("workers"))
+            .filter(|d| d.join("mlx_worker.py").is_file());
+
+        if cfg!(debug_assertions) {
+            if let Some(repo) = find_dev_repo_root() {
+                return repo;
+            }
+            if let Some(bundled) = bundled_workers {
+                return bundled;
+            }
+        } else {
+            if let Some(bundled) = bundled_workers {
+                return bundled;
+            }
+            if let Some(repo) = find_dev_repo_root() {
+                return repo;
             }
         }
 
-        if let Ok(exe) = std::env::current_exe() {
-            let mut cur = exe.parent();
-            for _ in 0..8 {
-                if let Some(dir) = cur {
-                    if dir.join("mlx_worker.py").is_file() {
-                        return dir.to_path_buf();
-                    }
-                    cur = dir.parent();
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    }
+
+    /// 解析可读写应用数据、模型权重与虚拟环境根目录 (`CORSE_HOME`)：
+    /// 1. 环境变量显式指定 `CORSE_HOME`（兼容 `CORSE_ROOT` / `ZIMAGE_ROOT`）优先；
+    /// 2. Dev 开发编译 (`cfg!(debug_assertions)`) 统一收纳在仓库内被 `.gitignore` 忽略的 `<repo>/.corse-dev`；
+    /// 3. Release 正式版固定使用用户主目录 `~/.corse`。
+    pub fn resolve_data_dir() -> (PathBuf, &'static str) {
+        for key in ["CORSE_HOME", "CORSE_ROOT", "ZIMAGE_ROOT"] {
+            if let Ok(val) = std::env::var(key) {
+                if !val.trim().is_empty() {
+                    return (expand_tilde(&val), "custom");
                 }
             }
         }
 
-        if let Ok(cwd) = std::env::current_dir() {
-            if cwd.join("mlx_worker.py").is_file() {
-                return cwd;
+        if cfg!(debug_assertions) {
+            if let Some(repo) = find_dev_repo_root() {
+                return (repo.join(".corse-dev"), "dev");
             }
-            if let Some(parent) = cwd.parent() {
-                if parent.join("mlx_worker.py").is_file() {
-                    return parent.to_path_buf();
-                }
-            }
+            let fallback = std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(".corse-dev");
+            return (fallback, "dev");
         }
 
-        let portable = default_portable_workspace();
-        provision_bundled_workers(app_handle, &portable);
-        portable
+        let rel_dir = default_release_data_dir();
+        migrate_legacy_documents_dir_if_needed(&rel_dir);
+        (rel_dir, "release")
     }
 
     pub fn new(app_handle: AppHandle) -> Self {
-        let root_dir = Self::resolve_root_dir(&app_handle);
-        let models_dir = root_dir.join("models");
-        let outputs_dir = root_dir.join("outputs");
+        let workers_dir = Self::resolve_workers_dir(&app_handle);
+        let (data_dir, storage_mode) = Self::resolve_data_dir();
+        let models_dir = data_dir.join("models");
+        let outputs_dir = data_dir.join("outputs");
         let videos_dir = outputs_dir.join("videos");
+        let _ = fs::create_dir_all(&data_dir);
         let _ = fs::create_dir_all(&models_dir);
         let _ = fs::create_dir_all(&outputs_dir);
         let _ = fs::create_dir_all(&videos_dir);
@@ -335,7 +412,9 @@ impl MlxEngine {
         let initial_cache_stats = scan_historical_cache_stats(&outputs_dir.join("traces"));
 
         let engine = Self {
-            root_dir,
+            data_dir,
+            workers_dir,
+            storage_mode,
             models_dir,
             outputs_dir,
             videos_dir,
@@ -356,7 +435,7 @@ impl MlxEngine {
             app_handle,
         };
         // Only auto-spawn MLX worker if local .venv exists; clean Macs run auto-setup inside Welcome first
-        if engine.root_dir.join(".venv/bin/python3").is_file() {
+        if engine.data_dir.join(".venv/bin/python3").is_file() {
             engine.spawn_worker();
         }
         engine
@@ -423,7 +502,8 @@ impl MlxEngine {
             return Ok(());
         }
 
-        let root_dir = self.root_dir.clone();
+        let data_dir = self.data_dir.clone();
+        let workers_dir = self.workers_dir.clone();
         let app = self.app_handle.clone();
         let running = self.env_setup_running.clone();
         let use_mirror = mirror_mode.as_deref() == Some("mirror");
@@ -433,7 +513,8 @@ impl MlxEngine {
                 let _ = app.emit("env-setup-event", payload);
             };
 
-            let venv_py = root_dir.join(".venv/bin/python3");
+            let _ = fs::create_dir_all(&data_dir);
+            let venv_py = data_dir.join(".venv/bin/python3");
             let check_ready = |py: &Path| -> bool {
                 if !py.is_file() {
                     return false;
@@ -496,18 +577,18 @@ impl MlxEngine {
                 let venv_status = if let Some(ref uv) = uv_bin {
                     Command::new(uv)
                         .args(["venv", ".venv", "--python", "3.12"])
-                        .current_dir(&root_dir)
+                        .current_dir(&data_dir)
                         .status()
                         .or_else(|_| {
                             Command::new(uv)
                                 .args(["venv", ".venv"])
-                                .current_dir(&root_dir)
+                                .current_dir(&data_dir)
                                 .status()
                         })
                 } else {
                     Command::new(sys_py.as_ref().unwrap())
                         .args(["-m", "venv", ".venv"])
-                        .current_dir(&root_dir)
+                        .current_dir(&data_dir)
                         .status()
                 };
                 match venv_status {
@@ -523,8 +604,8 @@ impl MlxEngine {
                 }
             }
 
-            // Step 2: Install requirements.txt
-            let req_file = root_dir.join("requirements.txt");
+            // Step 2: Install requirements.txt from bundled/repo workers_dir
+            let req_file = workers_dir.join("requirements.txt");
             emit_env(json!({
                 "type": "env_stage",
                 "stage": "deps",
@@ -559,7 +640,8 @@ impl MlxEngine {
             };
 
             let spawned = cmd
-                .current_dir(&root_dir)
+                .current_dir(&data_dir)
+                .env("CORSE_HOME", &data_dir)
                 .env("PYTHONUNBUFFERED", "1")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -631,8 +713,8 @@ impl MlxEngine {
         self.is_ready.store(false, Ordering::SeqCst);
         self.is_generating.store(false, Ordering::SeqCst);
 
-        let python_bin = self.root_dir.join(".venv/bin/python3");
-        let worker_script = self.root_dir.join("mlx_worker.py");
+        let python_bin = self.data_dir.join(".venv/bin/python3");
+        let worker_script = self.workers_dir.join("mlx_worker.py");
 
         if !python_bin.is_file() || !worker_script.is_file() {
             let _ = self.app_handle.emit(
@@ -652,7 +734,8 @@ impl MlxEngine {
         let spawned = Command::new(&python_bin)
             .arg("-u")
             .arg(&worker_script)
-            .current_dir(&self.root_dir)
+            .current_dir(&self.data_dir)
+            .env("CORSE_HOME", &self.data_dir)
             .env("HF_HOME", &self.models_dir)
             .env("HF_ENDPOINT", "https://hf-mirror.com")
             .env("HF_XET_HIGH_PERFORMANCE", "1")
@@ -869,12 +952,12 @@ impl MlxEngine {
 
     /// 异步启动独立轻量 4-bit Qwen3-4B 子进程浓缩 ≤10 字标题，完全不阻塞主 MLX 生图进程与后续 query
     pub fn summarize_title_async(&self, session_id: String, prompt: String) {
-        let python_bin = self.root_dir.join(".venv/bin/python3");
-        let title_script = self.root_dir.join("title_worker.py");
+        let python_bin = self.data_dir.join(".venv/bin/python3");
+        let title_script = self.workers_dir.join("title_worker.py");
         if !python_bin.is_file() || !title_script.is_file() {
             return;
         }
-        let root_dir = self.root_dir.clone();
+        let data_dir = self.data_dir.clone();
         let models_dir = self.models_dir.clone();
         let app = self.app_handle.clone();
         let job_lock = self.title_job_lock.clone();
@@ -888,7 +971,8 @@ impl MlxEngine {
             let spawned = Command::new(&python_bin)
                 .arg("-u")
                 .arg(&title_script)
-                .current_dir(&root_dir)
+                .current_dir(&data_dir)
+                .env("CORSE_HOME", &data_dir)
                 .env("HF_HOME", &models_dir)
                 .env("PYTHONUNBUFFERED", "1")
                 .stdin(Stdio::piped())
@@ -940,12 +1024,12 @@ impl MlxEngine {
         if needs_respawn {
             let act = payload.get("action").and_then(|v| v.as_str());
             if act == Some("ping") || act == Some("unload") {
-                if self.root_dir.join(".venv/bin/python3").is_file() && act == Some("ping") {
+                if self.data_dir.join(".venv/bin/python3").is_file() && act == Some("ping") {
                     self.spawn_worker();
                 } else {
                     return Err("MLX 引擎未运行".to_string());
                 }
-            } else if self.root_dir.join(".venv/bin/python3").is_file() {
+            } else if self.data_dir.join(".venv/bin/python3").is_file() {
                 self.spawn_worker();
             }
         }
@@ -1000,16 +1084,18 @@ impl MlxEngine {
     }
 
     pub fn query_catalog(&self) -> Value {
-        let venv_py = self.root_dir.join(".venv/bin/python3");
+        let venv_py = self.data_dir.join(".venv/bin/python3");
         let python_bin = if venv_py.is_file() {
             venv_py
         } else {
             PathBuf::from("python3")
         };
-        let reg_script = self.root_dir.join("model_registry.py");
+        let reg_script = self.workers_dir.join("model_registry.py");
         if let Ok(out) = Command::new(&python_bin)
             .arg(&reg_script)
-            .current_dir(&self.root_dir)
+            .current_dir(&self.data_dir)
+            .env("CORSE_HOME", &self.data_dir)
+            .env("HF_HOME", &self.models_dir)
             .output()
         {
             if out.status.success() {
@@ -1025,13 +1111,13 @@ impl MlxEngine {
         if self.download_pid.load(Ordering::SeqCst) > 0 {
             return Err("当前已有一个模型正在下载中，请等待完成或先点击暂停".to_string());
         }
-        let venv_py = self.root_dir.join(".venv/bin/python3");
+        let venv_py = self.data_dir.join(".venv/bin/python3");
         let python_bin = if venv_py.is_file() {
             venv_py
         } else {
             PathBuf::from("python3")
         };
-        let dl_script = self.root_dir.join("model_downloader.py");
+        let dl_script = self.workers_dir.join("model_downloader.py");
         let (source_mode, hf_endpoint) = match mirror_mode.as_deref() {
             Some("mirror") => ("mirror", "https://hf-mirror.com"),
             _ => ("official", "https://huggingface.co"),
@@ -1040,7 +1126,8 @@ impl MlxEngine {
             .arg("-u")
             .arg(&dl_script)
             .arg(&model_id)
-            .current_dir(&self.root_dir)
+            .current_dir(&self.data_dir)
+            .env("CORSE_HOME", &self.data_dir)
             .env("HF_HOME", &self.models_dir)
             .env("HF_ENDPOINT", hf_endpoint)
             .env("CORSE_DOWNLOAD_SOURCE", source_mode)
@@ -1179,16 +1266,16 @@ impl MlxEngine {
             return Err("当前已有视频正在渲染中，请等待完成或先点击停止".to_string());
         }
         let _ = self.send_command(&json!({"action": "unload"}));
-        let venv_vid_py = self.root_dir.join(".venv-video/bin/python3");
-        let venv_main_py = self.root_dir.join(".venv/bin/python3");
+        let venv_vid_py = self.data_dir.join(".venv-video/bin/python3");
+        let venv_main_py = self.data_dir.join(".venv/bin/python3");
         let python_bin = if venv_vid_py.is_file() {
             venv_vid_py
-        } else if venv_main_py.is_file() && self.root_dir.join(".venv/bin/ltx-2-mlx").is_file() {
+        } else if venv_main_py.is_file() && self.data_dir.join(".venv/bin/ltx-2-mlx").is_file() {
             venv_main_py
         } else {
             return Err("未检测到本地视频推理环境 (.venv-video)，请确认已安装 LTX-2.3 视频运行依赖".to_string());
         };
-        let worker_script = self.root_dir.join("video_worker.py");
+        let worker_script = self.workers_dir.join("video_worker.py");
         if !worker_script.is_file() {
             return Err("未找到视频推理脚本 (video_worker.py)".to_string());
         }
@@ -1197,7 +1284,8 @@ impl MlxEngine {
         let mut child = Command::new(&python_bin)
             .arg("-u")
             .arg(&worker_script)
-            .current_dir(&self.root_dir)
+            .current_dir(&self.data_dir)
+            .env("CORSE_HOME", &self.data_dir)
             .env("HF_HOME", &self.models_dir)
             .env("HF_ENDPOINT", "https://hf-mirror.com")
             .env("PYTHONUNBUFFERED", "1")
@@ -1369,15 +1457,19 @@ impl MlxEngine {
             .lock()
             .map(|d| d.clone())
             .unwrap_or_else(|_| "Apple Silicon GPU".to_string());
-        let mlx_env_ready = self.root_dir.join(".venv/bin/python3").is_file()
-            && self.root_dir.join("mlx_worker.py").is_file();
+        let mlx_env_ready = self.data_dir.join(".venv/bin/python3").is_file()
+            && self.workers_dir.join("mlx_worker.py").is_file();
         let cache_stats = self
             .cache_stats
             .lock()
             .map(|s| s.clone())
             .unwrap_or_default();
+        let data_dir_str = self.data_dir.to_string_lossy().to_string();
         AppInfo {
-            root_dir: self.root_dir.to_string_lossy().to_string(),
+            root_dir: data_dir_str.clone(),
+            data_dir: data_dir_str,
+            workers_dir: self.workers_dir.to_string_lossy().to_string(),
+            storage_mode: self.storage_mode.to_string(),
             models_dir: self.models_dir.to_string_lossy().to_string(),
             outputs_dir: self.outputs_dir.to_string_lossy().to_string(),
             videos_dir: self.videos_dir.to_string_lossy().to_string(),
