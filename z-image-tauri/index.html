@@ -153,6 +153,24 @@
 
           <!-- 中栏：统一三大模式舞台（生图 / 模型 PK / 视频）+ S1 悬浮胶囊 + 统一底部大输入框 -->
           <main class="center-pane" id="centerPane">
+            <!-- 顶层内联引擎自愈恢复横幅（仅在 MLX 引擎意外退出 / 未启动 / Python 环境异常时显示） -->
+            <div id="engineFaultBanner" class="engine-fault-banner" hidden role="alert">
+              <div class="efb-left">
+                <span class="efb-icon" aria-hidden="true">!</span>
+                <div class="efb-copy">
+                  <div id="efbTitle" class="efb-title">MLX 推理引擎已断开</div>
+                  <div id="efbDesc" class="efb-desc">已自动解除挂起锁并保留当前会话进度，点击右侧按钮即可一键恢复引擎。</div>
+                </div>
+              </div>
+              <div class="efb-actions">
+                <button id="efbEnvRepairBtn" type="button" class="efb-btn" hidden>修复运行环境</button>
+                <button id="efbRestartBtn" type="button" class="efb-btn efb-btn-primary">⚡ 一键重启引擎</button>
+                <button id="efbDismissBtn" type="button" class="btn-icon-action btn-icon-xs" data-tip="暂时关闭提示" aria-label="关闭提示">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+                </button>
+              </div>
+            </div>
+
             <div class="chat-feed-wrap">
               <div class="chat-feed" id="chatFeed">
                 <!-- 模式 1：对话生图流 -->
@@ -229,16 +247,19 @@
                     <span class="s1-dot" aria-hidden="true"></span>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
                     <span>生图</span>
+                    <svg class="s1-lock-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
                   </button>
                   <button type="button" class="s1-tab" data-mode="arena">
                     <span class="s1-dot" aria-hidden="true"></span>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="7" height="16" rx="1.5"/><rect x="14" y="4" width="7" height="16" rx="1.5"/></svg>
                     <span>模型 PK</span>
+                    <svg class="s1-lock-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
                   </button>
                   <button type="button" class="s1-tab" data-mode="video">
                     <span class="s1-dot" aria-hidden="true"></span>
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
                     <span>视频</span>
+                    <svg class="s1-lock-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
                   </button>
                 </nav>
 
@@ -645,16 +666,23 @@
               </div>
             </div>
 
+            <!-- 模型权重缓存状态与本机累计命中率遥测条 -->
+            <div id="cacheTelemetryBar" class="cache-telemetry-bar" hidden>
+              <span id="cacheStatusBadge" class="cache-status-badge"></span>
+              <span id="cacheRateLabel" class="cache-rate-label mono-val"></span>
+            </div>
+
             <!-- 自动最耗时瓶颈诊断条 (点击直达该 Span) -->
             <button id="bottleneckBanner" type="button" class="bottleneck-bar" hidden>
               <span class="bn-dot"></span>
               <span id="bottleneckText" class="bn-text"></span>
             </button>
 
-            <!-- 分段占比条 + Qwen3 Token 气泡 -->
+            <!-- 分段占比条 + 千问全系分词摘要与展开透视面板 -->
             <div class="trace-overview">
               <div id="segmentBar" class="segment-bar"></div>
               <div id="tokenSummaryRow" class="token-summary-row"></div>
+              <div id="tokenDetailPanel" class="token-detail-panel" hidden></div>
             </div>
 
             <!-- Span 层级调用树 (Waterfall) -->

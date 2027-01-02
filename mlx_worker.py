@@ -7,11 +7,13 @@ Corse 单线程常驻 Apple MLX 推理引擎 Worker（含完整推理可观测�
 """
 
 import base64
+import ctypes
 import gc
 import io
 import json
 import os
 import random
+import select
 import signal
 import sys
 import time
@@ -30,6 +32,7 @@ if str(BASE_DIR) not in sys.path:
 
 from model_registry import (  # noqa: E402
     CATALOG_BY_ID,
+    LOCAL_MODELS_DIR,
     MODELS_DIR,
     OUTPUTS_DIR,
     TRACES_DIR,
@@ -310,6 +313,44 @@ _MODEL: ZImage | None = None
 _MODEL_KEY: tuple[int, bool] | None = None
 _EXTRA_MODEL = None
 _EXTRA_MODEL_KEY: tuple[str, bool] | None = None
+_IDLE_UNLOAD_SEC: int = max(0, int(os.environ.get("CORSE_IDLE_UNLOAD_SEC", "300")))
+
+
+def _release_macos_malloc_pressure() -> None:
+    """通知 macOS libmalloc 释放已空闲的虚拟内存竞技场页，使系统监视器读数立即回落。"""
+    try:
+        libc = ctypes.CDLL(None)
+        libc.malloc_zone_pressure_relief.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        libc.malloc_zone_pressure_relief.restype = ctypes.c_size_t
+        libc.malloc_zone_pressure_relief(None, 0)
+    except Exception:
+        pass
+
+
+def _get_resident_model_id(use_fp16: bool | None = None) -> str | None:
+    """返回当前常驻统一内存的模型 ID；若传入 use_fp16 则同时校验计算精度是否可直接命中热缓存。"""
+    if _MODEL is not None and _MODEL_KEY is not None:
+        q_bits, loaded_fp16 = _MODEL_KEY
+        if use_fp16 is not None and bool(use_fp16) != bool(loaded_fp16):
+            return None
+        return "z-image-turbo-q8" if q_bits == 8 else "z-image-turbo"
+    if _EXTRA_MODEL is not None and _EXTRA_MODEL_KEY is not None:
+        mid, loaded_fp16 = _EXTRA_MODEL_KEY
+        if use_fp16 is not None:
+            meta = CATALOG_BY_ID.get(mid) or {}
+            eff_fp16 = bool(use_fp16 and meta.get("supports_fp16", True))
+            if eff_fp16 != bool(loaded_fp16):
+                return None
+        return mid
+    return None
+
+
+def _get_resident_model_label() -> str | None:
+    mid = _get_resident_model_id(None)
+    if not mid:
+        return None
+    meta = CATALOG_BY_ID.get(mid)
+    return meta["name"] if meta else mid
 
 
 def unload_all_models() -> None:
@@ -321,6 +362,7 @@ def unload_all_models() -> None:
         _EXTRA_MODEL_KEY = None
         gc.collect()
         mx.clear_cache()
+        _release_macos_malloc_pressure()
 
 
 def ensure_model(quantize_bits: int, use_fp16: bool, req_id: str) -> tuple[ZImage, float, bool]:
@@ -390,7 +432,8 @@ def ensure_extra_model(model_id: str, use_fp16: bool, req_id: str):
             f"模型「{meta['name']}」尚未下载！请先前往顶部「模型库」一键下载（{meta['source_label']}）。"
         )
 
-    key = (model_id, use_fp16)
+    eff_fp16 = bool(use_fp16 and meta.get("supports_fp16", True))
+    key = (model_id, eff_fp16)
     t0 = time.perf_counter()
     if _EXTRA_MODEL is not None and _EXTRA_MODEL_KEY == key:
         return _EXTRA_MODEL, 0.0, True
@@ -414,7 +457,7 @@ def ensure_extra_model(model_id: str, use_fp16: bool, req_id: str):
             "message": f"正在加载 {meta['name']} 到 Apple M1 Max 统一内存...",
         }
     )
-    compute_dtype = mx.float16 if (use_fp16 and meta.get("supports_fp16", True)) else None
+    compute_dtype = mx.float16 if eff_fp16 else None
     mc = AVAILABLE_MODELS[meta["mflux_config"]]
     path_str = str(local_dir)
 
@@ -664,7 +707,145 @@ def _resolve_prompt_with_context(
     return fallback, "rewrite", 0, ms
 
 
+_TOKENIZER_META_BY_MODEL = {
+    "z-image-turbo": ("tokenizer.qwen3", "Qwen3-4B"),
+    "z-image-turbo-q8": ("tokenizer.qwen3", "Qwen3-4B"),
+    "qwen-image-2.1-turbo": ("tokenizer.qwen3_vl", "Qwen3-VL"),
+    "flux2-klein-4b": ("tokenizer.qwen3", "Qwen3"),
+    "flux3-image-klein": ("tokenizer.qwen3_vl", "Qwen3-VL"),
+    "krea-2": ("tokenizer.qwen3_vl", "Qwen3-VL"),
+}
+
+
+def _extract_tokenizer_telemetry(model, model_id: str, effective_prompt: str) -> dict | None:
+    """
+    提取千问全系分词器（Qwen3-4B / Qwen3-VL / Qwen2TokenizerFast）的完整分词细节：
+    - 统计含 ChatML 模板的总输入 token_count / max_tokens
+    - 通过 return_offsets_mapping=True 提取用户 Query 正文的精确断词边界 (start, end) 与每个 token 对应的词表 ID
+    - 对多字节 BPE 拆分的生僻字或 Emoji 自动关联原文字符并标注字节分片 (1/2, 2/2)，避免单 token 解码出现乱码替换符
+    """
+    tokenizers_map = getattr(model, "tokenizers", None) or {}
+    if not tokenizers_map:
+        return None
+
+    lang_tok = None
+    for k in ("z_image", "qwen21", "qwen3_vl", "qwen3vl", "qwen3"):
+        if k in tokenizers_map:
+            lang_tok = tokenizers_map[k]
+            break
+    if lang_tok is None:
+        lang_tok = next(iter(tokenizers_map.values()))
+
+    span_name, family_label = _TOKENIZER_META_BY_MODEL.get(model_id, ("tokenizer.qwen", "Qwen3"))
+    tok_out = lang_tok.tokenize(effective_prompt)
+    num_valid = int(mx.sum(tok_out.attention_mask[0]).item())
+    max_tokens = int(getattr(lang_tok, "max_length", 512) or 512)
+    full_ids = tok_out.input_ids[0].tolist()[:num_valid]
+    inner_tok = getattr(lang_tok, "tokenizer", None)
+    tok_cls_name = type(inner_tok).__name__ if inner_tok is not None else type(lang_tok).__name__
+
+    full_pieces: list[dict] = []
+    query_tokens: list[dict] = []
+    query_token_count = 0
+    query_truncated = False
+    max_query_capture = 256
+
+    if inner_tok is not None:
+        for tid in full_ids[:120]:
+            full_pieces.append({"id": int(tid), "text": inner_tok.decode([int(tid)])})
+
+        try:
+            enc = inner_tok(
+                effective_prompt,
+                add_special_tokens=False,
+                return_offsets_mapping=True,
+            )
+            q_ids = list(enc["input_ids"])
+            q_offsets = list(enc["offset_mapping"])
+            query_token_count = len(q_ids)
+            query_truncated = query_token_count > max_query_capture
+
+            span_counts: dict[tuple[int, int], int] = {}
+            for s_raw, e_raw in q_offsets[:max_query_capture]:
+                s_i, e_i = int(s_raw), int(e_raw)
+                if e_i > s_i:
+                    span_counts[(s_i, e_i)] = span_counts.get((s_i, e_i), 0) + 1
+
+            span_seen: dict[tuple[int, int], int] = {}
+            prompt_len = len(effective_prompt)
+            for idx, (tid, (s_raw, e_raw)) in enumerate(
+                zip(q_ids[:max_query_capture], q_offsets[:max_query_capture])
+            ):
+                s_i, e_i = int(s_raw), int(e_raw)
+                tid_int = int(tid)
+                sub = effective_prompt[s_i:e_i] if (0 <= s_i < e_i <= prompt_len) else ""
+                total_parts = span_counts.get((s_i, e_i), 1) if e_i > s_i else 1
+                if total_parts > 1:
+                    part_idx = span_seen.get((s_i, e_i), 0) + 1
+                    span_seen[(s_i, e_i)] = part_idx
+                    query_tokens.append(
+                        {
+                            "idx": idx,
+                            "id": tid_int,
+                            "text": sub,
+                            "start": s_i,
+                            "end": e_i,
+                            "part": f"{part_idx}/{total_parts}",
+                        }
+                    )
+                else:
+                    piece_txt = sub if sub else inner_tok.decode([tid_int])
+                    query_tokens.append(
+                        {
+                            "idx": idx,
+                            "id": tid_int,
+                            "text": piece_txt,
+                            "start": s_i,
+                            "end": e_i,
+                        }
+                    )
+        except Exception:
+            try:
+                q_ids = list(inner_tok.encode(effective_prompt, add_special_tokens=False))
+                query_token_count = len(q_ids)
+                query_truncated = query_token_count > max_query_capture
+                for idx, tid in enumerate(q_ids[:max_query_capture]):
+                    tid_int = int(tid)
+                    query_tokens.append(
+                        {
+                            "idx": idx,
+                            "id": tid_int,
+                            "text": inner_tok.decode([tid_int]),
+                        }
+                    )
+            except Exception:
+                pass
+
+    template_tokens = max(0, num_valid - query_token_count) if query_token_count > 0 else 0
+    return {
+        "span_name": span_name,
+        "tokenizer_family": family_label,
+        "tokenizer_class": tok_cls_name,
+        "token_count": num_valid,
+        "query_token_count": query_token_count or num_valid,
+        "template_token_count": template_tokens,
+        "max_tokens": max_tokens,
+        "query_text": effective_prompt,
+        "query_tokens": query_tokens,
+        "query_tokens_truncated": query_truncated,
+        "tokens": full_pieces,
+        "tokens_truncated": num_valid > 120,
+    }
+
+
+_LAST_STOP_KIND: str | None = None
+_LAST_STOP_MSG: str | None = None
+
+
 def handle_generate(cmd: dict, emit_done: bool = True) -> dict | None:
+    global _LAST_STOP_KIND, _LAST_STOP_MSG
+    _LAST_STOP_KIND = None
+    _LAST_STOP_MSG = None
     model_id = str(cmd.get("model_id") or "z-image-turbo")
     if model_id not in ("z-image-turbo", "z-image-turbo-q8"):
         return handle_extra_model_generate(cmd, emit_done=emit_done)
@@ -896,27 +1077,36 @@ def handle_generate(cmd: dict, emit_done: bool = True) -> dict | None:
             attributes={"prompt_chars": len(effective_prompt)},
         )
         open_spans.append("tokenize")
-        tok = model.tokenizers["z_image"]
-        tok_out = tok.tokenize(effective_prompt)
-        num_valid = int(mx.sum(tok_out.attention_mask[0]).item())
-        max_tokens = int(getattr(tok, "max_length", 512) or 512)
-        token_ids = tok_out.input_ids[0].tolist()[:num_valid]
-        inner_tok = getattr(tok, "tokenizer", None)
-        token_pieces = []
-        if inner_tok is not None:
-            for tid in token_ids[:80]:
-                token_pieces.append({"id": int(tid), "text": inner_tok.decode([int(tid)])})
-        trace.end_span(
-            "tokenize",
-            status="ok",
-            attributes={
-                "prompt_chars": len(effective_prompt),
-                "token_count": num_valid,
-                "max_tokens": max_tokens,
-                "tokens": token_pieces,
-                "tokens_truncated": num_valid > 80,
-            },
-        )
+        tok_info = _extract_tokenizer_telemetry(model, model_id, effective_prompt)
+        if tok_info is not None:
+            num_valid = tok_info["token_count"]
+            query_token_count = tok_info["query_token_count"]
+            max_tokens = tok_info["max_tokens"]
+            if "tokenize" in trace.spans:
+                trace.spans["tokenize"]["label"] = f"tokenizer.qwen3 ({query_token_count} 词)"
+            trace.end_span(
+                "tokenize",
+                status="ok",
+                attributes={
+                    "prompt_chars": len(effective_prompt),
+                    "tokenizer_family": tok_info["tokenizer_family"],
+                    "tokenizer_class": tok_info["tokenizer_class"],
+                    "token_count": num_valid,
+                    "query_token_count": query_token_count,
+                    "template_token_count": tok_info["template_token_count"],
+                    "max_tokens": max_tokens,
+                    "query_text": tok_info["query_text"],
+                    "query_tokens": tok_info["query_tokens"],
+                    "query_tokens_truncated": tok_info["query_tokens_truncated"],
+                    "tokens": tok_info["tokens"],
+                    "tokens_truncated": tok_info["tokens_truncated"],
+                },
+            )
+        else:
+            num_valid = 0
+            query_token_count = 0
+            max_tokens = 512
+            trace.end_span("tokenize", status="ok", attributes={"prompt_chars": len(effective_prompt)})
         open_spans.remove("tokenize")
 
         # ---------- Span 3: Qwen3-4B Text Encoder ----------
@@ -1397,8 +1587,11 @@ def handle_generate(cmd: dict, emit_done: bool = True) -> dict | None:
             "elapsed_sec": gen_sec,
             "total_ms": total_ms,
             "load_sec": load_sec,
+            "model_cache_hit": cache_hit,
             "ttft_ms": ttft_ms,
+            "tokenizer_family": "Qwen3-4B",
             "token_count": num_valid,
+            "query_token_count": query_token_count,
             "max_tokens": max_tokens,
             "token_speed_tps": token_speed_tps,
             "encode_cache_hit": encode_cache_hit,
@@ -1440,8 +1633,11 @@ def handle_generate(cmd: dict, emit_done: bool = True) -> dict | None:
             "elapsed_sec": gen_sec,
             "total_ms": total_ms,
             "load_sec": load_sec,
+            "model_cache_hit": cache_hit,
             "ttft_ms": ttft_ms,
+            "tokenizer_family": "Qwen3-4B",
             "token_count": num_valid,
+            "query_token_count": query_token_count,
             "max_tokens": max_tokens,
             "token_speed_tps": token_speed_tps,
             "encode_cache_hit": encode_cache_hit,
@@ -1457,6 +1653,8 @@ def handle_generate(cmd: dict, emit_done: bool = True) -> dict | None:
             emit(done_ev)
         return done_ev
     except (StopImageGenerationException, KeyboardInterrupt):
+        _LAST_STOP_KIND = "cancelled"
+        _LAST_STOP_MSG = "已停止当前生成"
         for sid in reversed(open_spans):
             trace.end_span(sid, status="cancelled")
         flush_partial_trace("cancelled")
@@ -1472,6 +1670,8 @@ def handle_generate(cmd: dict, emit_done: bool = True) -> dict | None:
         )
         return None
     except Exception as exc:  # noqa: BLE001
+        _LAST_STOP_KIND = "error"
+        _LAST_STOP_MSG = str(exc)
         for sid in reversed(open_spans):
             trace.end_span(sid, status="error", attributes={"error": str(exc)})
         flush_partial_trace("error")
@@ -1526,7 +1726,20 @@ def _generic_vae_preview(model, latent_creator, latents: mx.array, config: Confi
 
 
 class _MultiModelTraceCallback(BeforeLoopCallback, InLoopCallback, AfterLoopCallback):
-    def __init__(self, trace, req_id, model_id, model_name, model, latent_creator, preview_mode, open_spans, t_gen0):
+    def __init__(
+        self,
+        trace,
+        req_id,
+        model_id,
+        model_name,
+        model,
+        latent_creator,
+        preview_mode,
+        open_spans,
+        t_gen0,
+        token_count: int | None = None,
+        max_tokens: int | None = None,
+    ):
         self.trace = trace
         self.req_id = req_id
         self.model_id = model_id
@@ -1536,6 +1749,10 @@ class _MultiModelTraceCallback(BeforeLoopCallback, InLoopCallback, AfterLoopCall
         self.preview_mode = preview_mode
         self.open_spans = open_spans
         self.t_gen0 = t_gen0
+        self.token_count = token_count
+        self.max_tokens = max_tokens
+        self.token_speed_tps: float | None = None
+        self.encode_cache_hit: bool = False
         self.step_count = 0
         self.total_steps = 8
         self.current_step_span: str | None = None
@@ -1545,7 +1762,18 @@ class _MultiModelTraceCallback(BeforeLoopCallback, InLoopCallback, AfterLoopCall
 
     def call_before_loop(self, seed, prompt, latents, config, **kwargs) -> None:
         if "prompt_encode" in self.open_spans:
-            self.trace.end_span("prompt_encode", status="ok", attributes={"latent_shape": str(list(latents.shape))})
+            enc_sp = self.trace.spans.get("prompt_encode")
+            enc_ms = max(1.0, self.trace.now_ms() - (enc_sp["start_ms"] if enc_sp else 0.0))
+            enc_attrs = {"latent_shape": str(list(latents.shape))}
+            if self.token_count and self.token_count > 0:
+                self.token_speed_tps = round(self.token_count / max(enc_ms / 1000.0, 0.001), 1)
+                self.encode_cache_hit = enc_ms < 25.0
+                enc_attrs["token_count"] = self.token_count
+                if self.max_tokens:
+                    enc_attrs["max_tokens"] = self.max_tokens
+                enc_attrs["token_speed_tps"] = self.token_speed_tps
+                enc_attrs["encode_cache_hit"] = self.encode_cache_hit
+            self.trace.end_span("prompt_encode", status="ok", attributes=enc_attrs)
             self.open_spans.remove("prompt_encode")
         init_step = getattr(config, "init_time_step", 0) or 0
         self.total_steps = max(1, int(config.num_inference_steps) - int(init_step))
@@ -1615,6 +1843,7 @@ class _MultiModelTraceCallback(BeforeLoopCallback, InLoopCallback, AfterLoopCall
 
 
 def handle_extra_model_generate(cmd: dict, emit_done: bool = True) -> dict | None:
+    global _LAST_STOP_KIND, _LAST_STOP_MSG
     req_id = str(cmd.get("req_id", "1"))
     session_id = str(cmd.get("session_id", ""))
     model_id = str(cmd.get("model_id", "flux3-image-klein"))
@@ -1696,8 +1925,50 @@ def handle_extra_model_generate(cmd: dict, emit_done: bool = True) -> dict | Non
         trace.end_span("model_load", status="ok", attributes={"cache_hit": cache_hit, "load_sec": load_sec, "repo": meta["repo_id"]})
         open_spans.remove("model_load")
 
+        # 采集千问系分词器（Qwen3-VL / Qwen3）逐词 Token + 词表 ID 编号与 Query 断词边界
+        tok_span_name, tok_family = _TOKENIZER_META_BY_MODEL.get(model_id, ("tokenizer.qwen", "Qwen3"))
+        trace.start_span("tokenize", root_id, tok_span_name, "tokenize", tok_span_name, {"prompt_chars": len(effective_prompt)})
+        open_spans.append("tokenize")
+        tok_info = _extract_tokenizer_telemetry(model, model_id, effective_prompt)
+        tok_num_valid = None
+        tok_query_count = None
+        tok_max_len = None
+        if tok_info is not None:
+            tok_num_valid = tok_info["token_count"]
+            tok_query_count = tok_info["query_token_count"]
+            tok_max_len = tok_info["max_tokens"]
+            tok_family = tok_info["tokenizer_family"]
+            if "tokenize" in trace.spans:
+                trace.spans["tokenize"]["label"] = f"{tok_info['span_name']} ({tok_query_count} 词)"
+            trace.end_span(
+                "tokenize",
+                status="ok",
+                attributes={
+                    "prompt_chars": len(effective_prompt),
+                    "tokenizer_family": tok_family,
+                    "tokenizer_class": tok_info["tokenizer_class"],
+                    "token_count": tok_num_valid,
+                    "query_token_count": tok_query_count,
+                    "template_token_count": tok_info["template_token_count"],
+                    "max_tokens": tok_max_len,
+                    "query_text": tok_info["query_text"],
+                    "query_tokens": tok_info["query_tokens"],
+                    "query_tokens_truncated": tok_info["query_tokens_truncated"],
+                    "tokens": tok_info["tokens"],
+                    "tokens_truncated": tok_info["tokens_truncated"],
+                },
+            )
+        else:
+            trace.end_span("tokenize", status="ok", attributes={"prompt_chars": len(effective_prompt)})
+        open_spans.remove("tokenize")
+
         t_gen0 = time.perf_counter()
-        trace.start_span("prompt_encode", root_id, "encoder.prompt_init", "encoder", f"{meta['name']} 文本编码与潜空间初始化")
+        enc_label = (
+            f"{tok_family} 文本编码 ({tok_num_valid} tok)"
+            if tok_num_valid
+            else f"{meta['name']} 文本编码与潜空间初始化"
+        )
+        trace.start_span("prompt_encode", root_id, "encoder.prompt_init", "encoder", enc_label)
         open_spans.append("prompt_encode")
 
         lc_map = {
@@ -1706,7 +1977,19 @@ def handle_extra_model_generate(cmd: dict, emit_done: bool = True) -> dict | Non
             "flux2-klein-4b": Flux2LatentCreator,
             "krea-2": Krea2LatentCreator,
         }
-        cb = _MultiModelTraceCallback(trace, req_id, model_id, meta["name"], model, lc_map[model_id], preview_mode, open_spans, t_gen0)
+        cb = _MultiModelTraceCallback(
+            trace,
+            req_id,
+            model_id,
+            meta["name"],
+            model,
+            lc_map[model_id],
+            preview_mode,
+            open_spans,
+            t_gen0,
+            token_count=tok_num_valid,
+            max_tokens=tok_max_len,
+        )
         model.callbacks.before_loop.clear()
         model.callbacks.in_loop.clear()
         model.callbacks.after_loop.clear()
@@ -1768,7 +2051,14 @@ def handle_extra_model_generate(cmd: dict, emit_done: bool = True) -> dict | Non
             "elapsed_sec": gen_sec,
             "total_ms": total_ms,
             "load_sec": load_sec,
+            "model_cache_hit": cache_hit,
             "ttft_ms": cb.ttft_ms,
+            "tokenizer_family": tok_family,
+            "token_count": tok_num_valid,
+            "query_token_count": tok_query_count,
+            "max_tokens": tok_max_len,
+            "token_speed_tps": cb.token_speed_tps,
+            "encode_cache_hit": cb.encode_cache_hit,
             "avg_step_ms": avg_step_ms,
             "active_mem_gb": active_gb,
             "peak_mem_gb": peak_gb,
@@ -1783,6 +2073,8 @@ def handle_extra_model_generate(cmd: dict, emit_done: bool = True) -> dict | Non
             emit(done_ev)
         return done_ev
     except (StopImageGenerationException, KeyboardInterrupt):
+        _LAST_STOP_KIND = "cancelled"
+        _LAST_STOP_MSG = f"[{meta['name']}] 已停止当前生成"
         for sid in reversed(open_spans):
             trace.end_span(sid, status="cancelled")
         try:
@@ -1822,6 +2114,8 @@ def handle_extra_model_generate(cmd: dict, emit_done: bool = True) -> dict | Non
         )
         return None
     except Exception as exc:  # noqa: BLE001
+        _LAST_STOP_KIND = "error"
+        _LAST_STOP_MSG = str(exc)
         for sid in reversed(open_spans):
             trace.end_span(sid, status="error", attributes={"error": str(exc)})
         mx.clear_cache()
@@ -1849,13 +2143,34 @@ def handle_arena_generate(cmd: dict) -> None:
     use_default_steps = bool(cmd.get("use_default_steps", True))
     custom_steps = int(cmd.get("steps", 9))
 
-    emit({"type": "arena_start", "req_id": req_id, "models": models, "prompt": prompt, "seed": shared_seed, "width": width, "height": height})
+    # 热缓存优先调度（Warm-First Arena Scheduling）：若勾选列表中包含当前已常驻统一内存的模型，优先第 1 个执行以白捡一次 0ms 缓存命中（前端网格保持原列序）
+    resident_id = _get_resident_model_id(use_fp16)
+    exec_models = list(models)
+    warm_first_model = None
+    if resident_id and resident_id in exec_models:
+        warm_first_model = resident_id
+        if exec_models[0] != resident_id:
+            exec_models = [resident_id] + [m for m in exec_models if m != resident_id]
+
+    emit(
+        {
+            "type": "arena_start",
+            "req_id": req_id,
+            "models": models,
+            "exec_order": exec_models,
+            "warm_first_model": warm_first_model,
+            "prompt": prompt,
+            "seed": shared_seed,
+            "width": width,
+            "height": height,
+        }
+    )
     results = []
-    for idx, mid in enumerate(models, start=1):
+    for idx, mid in enumerate(exec_models, start=1):
         meta = CATALOG_BY_ID.get(mid)
         if not meta:
             continue
-        emit({"type": "arena_model_start", "req_id": req_id, "model_id": mid, "model_name": meta["name"], "index": idx, "total": len(models)})
+        emit({"type": "arena_model_start", "req_id": req_id, "model_id": mid, "model_name": meta["name"], "index": idx, "total": len(exec_models)})
         sub_cmd = {
             "req_id": f"{req_id}_{mid}",
             "session_id": "",
@@ -1871,11 +2186,22 @@ def handle_arena_generate(cmd: dict) -> None:
         }
         res = handle_generate(sub_cmd, emit_done=False)
         if res is None:
-            emit({"type": "arena_model_failed", "req_id": req_id, "model_id": mid})
-            break
+            if _LAST_STOP_KIND == "cancelled":
+                break
+            emit(
+                {
+                    "type": "arena_model_failed",
+                    "req_id": req_id,
+                    "model_id": mid,
+                    "error": _LAST_STOP_MSG or "模型推理失败",
+                }
+            )
+            continue
         results.append(res)
-        emit({"type": "arena_model_done", "req_id": req_id, "index": idx, "total": len(models), "result": res})
+        emit({"type": "arena_model_done", "req_id": req_id, "index": idx, "total": len(exec_models), "result": res})
 
+    order_index = {m: i for i, m in enumerate(models)}
+    results.sort(key=lambda r: order_index.get(r.get("model_id"), 999))
     emit({"type": "arena_complete", "req_id": req_id, "seed": shared_seed, "count": len(results), "results": results})
 
 
@@ -1906,11 +2232,59 @@ def main() -> None:
             "outputs_dir": str(OUTPUTS_DIR),
             "traces_dir": str(TRACES_DIR),
             "device": str(mx.default_device()),
+            "idle_unload_sec": _IDLE_UNLOAD_SEC,
         }
     )
 
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
+    stdin_buf = bytearray()
+    last_active_ts = time.monotonic()
+
+    while True:
+        nl_pos = stdin_buf.find(b"\n")
+        if nl_pos == -1:
+            has_resident = (_MODEL is not None) or (_EXTRA_MODEL is not None)
+            if has_resident and _IDLE_UNLOAD_SEC > 0:
+                idle_elapsed = time.monotonic() - last_active_ts
+                wait_timeout: float | None = max(0.25, _IDLE_UNLOAD_SEC - idle_elapsed)
+            else:
+                wait_timeout = None
+
+            try:
+                rlist, _, _ = select.select([0], [], [], wait_timeout)
+            except InterruptedError:
+                continue
+
+            if not rlist:
+                if (_MODEL is not None or _EXTRA_MODEL is not None) and (
+                    time.monotonic() - last_active_ts
+                ) >= _IDLE_UNLOAD_SEC:
+                    unloaded_label = _get_resident_model_label()
+                    unload_all_models()
+                    active_gb, _ = _mlx_mem_gb()
+                    idle_mins = max(1, round(_IDLE_UNLOAD_SEC / 60))
+                    emit(
+                        {
+                            "type": "auto_unloaded",
+                            "idle_sec": _IDLE_UNLOAD_SEC,
+                            "unloaded_model": unloaded_label,
+                            "active_mem_gb": active_gb,
+                            "message": f"引擎空闲 {idle_mins} 分钟，已自动释放常驻模型显存",
+                        }
+                    )
+                continue
+
+            try:
+                chunk = os.read(0, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            stdin_buf.extend(chunk)
+            continue
+
+        raw_bytes = bytes(stdin_buf[:nl_pos])
+        del stdin_buf[: nl_pos + 1]
+        line = raw_bytes.decode("utf-8", errors="replace").strip()
         if not line:
             continue
         try:
@@ -1921,15 +2295,27 @@ def main() -> None:
 
         action = cmd.get("action")
         if action == "ping":
-            emit({"type": "pong", "loaded_key": list(_MODEL_KEY) if _MODEL_KEY else None, "catalog": get_catalog_with_status()})
+            emit(
+                {
+                    "type": "pong",
+                    "loaded_key": list(_MODEL_KEY) if _MODEL_KEY else None,
+                    "resident_model_id": _get_resident_model_id(None),
+                    "catalog": get_catalog_with_status(),
+                }
+            )
         elif action == "unload":
             unload_all_models()
             emit({"type": "unloaded", "message": "已释放生图模型显存"})
         elif action == "generate":
+            last_active_ts = time.monotonic()
             handle_generate(cmd)
+            last_active_ts = time.monotonic()
         elif action == "arena_generate":
+            last_active_ts = time.monotonic()
             handle_arena_generate(cmd)
+            last_active_ts = time.monotonic()
         elif action == "summarize_title":
+            last_active_ts = time.monotonic()
             q_bits = int(cmd.get("quantize", 4))
             p_text = str(cmd.get("prompt", "")).strip()
             s_id = str(cmd.get("session_id", ""))
@@ -1937,6 +2323,7 @@ def main() -> None:
             t0 = time.perf_counter()
             title, ntok = _generate_session_title_qwen3(model, p_text, max_chars=10)
             mx.clear_cache()
+            last_active_ts = time.monotonic()
             emit(
                 {
                     "type": "session_title",

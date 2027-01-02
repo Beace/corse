@@ -287,6 +287,7 @@ export function initSlashCommands({
   popoverEl,
   triggerBtn,
   getCurrentMode,
+  isModeLocked,
   onExecuteAction,
   onAfterPromptFill,
 }) {
@@ -315,13 +316,14 @@ export function initSlashCommands({
 
   function buildGroupedItems(q) {
     const mode = getCurrentMode ? getCurrentMode() : "chat";
+    const locked = Boolean(isModeLocked && isModeLocked());
     const scored = [];
     for (const cmd of SLASH_COMMANDS) {
       const s = matchScore(cmd, q);
       if (s <= 0) continue;
-      // When query is empty (browsing `/`), only show current mode templates + actions so list stays crisp!
-      // When user types a query, search across ALL modes so `/vid` or `/pk` works from anywhere.
-      if (!q && cmd.kind === "prompt" && cmd.mode !== mode) continue;
+      // When session mode is already locked (has messages) OR query is empty, strictly show only current mode's prompt templates.
+      // When in an empty draft session and typing a query, allow discovering `/pk` or `/vid` templates and auto-switch draft mode!
+      if ((locked || !q) && cmd.kind === "prompt" && cmd.mode !== mode) continue;
       scored.push({ cmd, score: s + (cmd.mode === mode ? 15 : 0) });
     }
     if (q) {

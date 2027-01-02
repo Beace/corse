@@ -52,6 +52,101 @@ pub struct VideoItem {
     pub seed: Option<i64>,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CacheStats {
+    pub model_hits: u64,
+    pub model_total: u64,
+    pub encode_hits: u64,
+    pub encode_total: u64,
+}
+
+fn scan_historical_cache_stats(traces_dir: &Path) -> CacheStats {
+    let mut stats = CacheStats::default();
+    let Ok(rd) = fs::read_dir(traces_dir) else {
+        return stats;
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.ends_with(".trace.jsonl") || fname.starts_with("partial_") {
+            continue;
+        }
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        let reader = BufReader::new(file);
+        let mut got_model = false;
+        let mut got_encode = false;
+        for line in reader.lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            match v.get("record_type").and_then(|r| r.as_str()) {
+                Some("trace_meta") => {
+                    if let Some(summary) = v.get("summary") {
+                        if let Some(mh) = summary.get("model_cache_hit").and_then(|b| b.as_bool()) {
+                            stats.model_total += 1;
+                            if mh {
+                                stats.model_hits += 1;
+                            }
+                            got_model = true;
+                        }
+                        if let Some(eh) = summary.get("encode_cache_hit").and_then(|b| b.as_bool()) {
+                            stats.encode_total += 1;
+                            if eh {
+                                stats.encode_hits += 1;
+                            }
+                            got_encode = true;
+                        }
+                    }
+                }
+                Some("span") => {
+                    let sid = v.get("span_id").and_then(|s| s.as_str()).unwrap_or("");
+                    if !got_model && sid == "model_load" {
+                        if let Some(mh) = v
+                            .get("attributes")
+                            .and_then(|a| a.get("cache_hit"))
+                            .and_then(|b| b.as_bool())
+                        {
+                            stats.model_total += 1;
+                            if mh {
+                                stats.model_hits += 1;
+                            }
+                            got_model = true;
+                        }
+                    } else if !got_encode && (sid == "text_encode" || sid == "prompt_encode") {
+                        if let Some(eh) = v
+                            .get("attributes")
+                            .and_then(|a| a.get("encode_cache_hit"))
+                            .and_then(|b| b.as_bool())
+                        {
+                            stats.encode_total += 1;
+                            if eh {
+                                stats.encode_hits += 1;
+                            }
+                            got_encode = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if got_model && got_encode {
+                break;
+            }
+        }
+    }
+    stats
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AppInfo {
     pub root_dir: String,
@@ -67,6 +162,7 @@ pub struct AppInfo {
     pub sessions: Vec<ChatSession>,
     pub videos: Vec<VideoItem>,
     pub catalog: Value,
+    pub cache_stats: CacheStats,
 }
 
 fn detect_chip_name() -> String {
@@ -170,6 +266,7 @@ pub struct MlxEngine {
     stdin_tx: Arc<Mutex<Option<ChildStdin>>>,
     child_handle: Arc<Mutex<Option<Child>>>,
     child_pid: Arc<AtomicU32>,
+    worker_epoch: Arc<AtomicU32>,
     video_pid: Arc<AtomicU32>,
     download_pid: Arc<AtomicU32>,
     env_setup_running: Arc<AtomicBool>,
@@ -178,6 +275,7 @@ pub struct MlxEngine {
     is_generating: Arc<AtomicBool>,
     is_video_generating: Arc<AtomicBool>,
     device_name: Arc<Mutex<String>>,
+    cache_stats: Arc<Mutex<CacheStats>>,
     app_handle: AppHandle,
 }
 
@@ -234,6 +332,7 @@ impl MlxEngine {
         let _ = fs::create_dir_all(&videos_dir);
 
         let sessions_store = SessionStore::new(outputs_dir.clone());
+        let initial_cache_stats = scan_historical_cache_stats(&outputs_dir.join("traces"));
 
         let engine = Self {
             root_dir,
@@ -244,6 +343,7 @@ impl MlxEngine {
             stdin_tx: Arc::new(Mutex::new(None)),
             child_handle: Arc::new(Mutex::new(None)),
             child_pid: Arc::new(AtomicU32::new(0)),
+            worker_epoch: Arc::new(AtomicU32::new(0)),
             video_pid: Arc::new(AtomicU32::new(0)),
             download_pid: Arc::new(AtomicU32::new(0)),
             env_setup_running: Arc::new(AtomicBool::new(false)),
@@ -252,6 +352,7 @@ impl MlxEngine {
             is_generating: Arc::new(AtomicBool::new(false)),
             is_video_generating: Arc::new(AtomicBool::new(false)),
             device_name: Arc::new(Mutex::new("Apple Silicon GPU".to_string())),
+            cache_stats: Arc::new(Mutex::new(initial_cache_stats)),
             app_handle,
         };
         // Only auto-spawn MLX worker if local .venv exists; clean Macs run auto-setup inside Welcome first
@@ -526,6 +627,7 @@ impl MlxEngine {
 
     pub fn spawn_worker(&self) {
         self.shutdown_worker();
+        let my_epoch = self.worker_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.is_ready.store(false, Ordering::SeqCst);
         self.is_generating.store(false, Ordering::SeqCst);
 
@@ -536,11 +638,11 @@ impl MlxEngine {
             let _ = self.app_handle.emit(
                 "mlx-event",
                 serde_json::json!({
-                    "type": "error",
+                    "type": "engine_crashed",
+                    "reason": "env_missing",
                     "message": format!(
-                        "未找到本地 MLX 运行环境: {} 或 {}",
-                        python_bin.display(),
-                        worker_script.display()
+                        "未找到本地 Python / MLX 运行环境 ({})",
+                        python_bin.display()
                     )
                 }),
             );
@@ -576,44 +678,11 @@ impl MlxEngine {
                     *cguard = Some(child);
                 }
 
-                if let Some(out) = stdout {
-                    let app = self.app_handle.clone();
-                    let ready_flag = self.is_ready.clone();
-                    let gen_flag = self.is_generating.clone();
-                    let dev_name = self.device_name.clone();
-                    thread::spawn(move || {
-                        let reader = BufReader::new(out);
-                        for line in reader.lines().map_while(Result::ok) {
-                            let trimmed = line.trim();
-                            if trimmed.starts_with('{') {
-                                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                                    match val.get("type").and_then(|v| v.as_str()) {
-                                        Some("ready") => {
-                                            ready_flag.store(true, Ordering::SeqCst);
-                                            if let Some(d) = val.get("device").and_then(|v| v.as_str()) {
-                                                if let Ok(mut dn) = dev_name.lock() {
-                                                    *dn = d.to_string();
-                                                }
-                                            }
-                                        }
-                                        Some("trace_start") => {
-                                            gen_flag.store(true, Ordering::SeqCst);
-                                        }
-                                        Some("done") | Some("cancelled") | Some("error") | Some("arena_complete") => {
-                                            gen_flag.store(false, Ordering::SeqCst);
-                                        }
-                                        _ => {}
-                                    }
-                                    let _ = app.emit("mlx-event", val);
-                                }
-                            }
-                        }
-                        gen_flag.store(false, Ordering::SeqCst);
-                    });
-                }
+                let stderr_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
                 if let Some(err) = stderr {
                     let app = self.app_handle.clone();
+                    let tail_ref = stderr_tail.clone();
                     thread::spawn(move || {
                         let mut reader = BufReader::new(err);
                         let mut buf = Vec::with_capacity(512);
@@ -625,9 +694,15 @@ impl MlxEngine {
                             if byte[0] == b'\n' || byte[0] == b'\r' {
                                 if !buf.is_empty() {
                                     if let Ok(s) = String::from_utf8(buf.clone()) {
-                                        let clean = s.trim();
+                                        let clean = s.trim().to_string();
                                         if !clean.is_empty() {
-                                            let _ = app.emit("mlx-log", clean.to_string());
+                                            if let Ok(mut t) = tail_ref.lock() {
+                                                t.push(clean.clone());
+                                                if t.len() > 8 {
+                                                    t.remove(0);
+                                                }
+                                            }
+                                            let _ = app.emit("mlx-log", clean);
                                         }
                                     }
                                     buf.clear();
@@ -638,12 +713,149 @@ impl MlxEngine {
                         }
                     });
                 }
+
+                if let Some(out) = stdout {
+                    let app = self.app_handle.clone();
+                    let ready_flag = self.is_ready.clone();
+                    let gen_flag = self.is_generating.clone();
+                    let dev_name = self.device_name.clone();
+                    let epoch_ref = self.worker_epoch.clone();
+                    let pid_ref = self.child_pid.clone();
+                    let stdin_ref = self.stdin_tx.clone();
+                    let child_ref = self.child_handle.clone();
+                    let tail_ref = stderr_tail.clone();
+                    let stats_ref = self.cache_stats.clone();
+
+                    thread::spawn(move || {
+                        let reader = BufReader::new(out);
+                        for line in reader.lines().map_while(Result::ok) {
+                            let trimmed = line.trim();
+                            if trimmed.starts_with('{') {
+                                if let Ok(mut val) = serde_json::from_str::<Value>(trimmed) {
+                                    let ev_type = val
+                                        .get("type")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.to_string());
+                                    match ev_type.as_deref() {
+                                        Some("ready") => {
+                                            ready_flag.store(true, Ordering::SeqCst);
+                                            if let Some(d) = val.get("device").and_then(|v| v.as_str()) {
+                                                if let Ok(mut dn) = dev_name.lock() {
+                                                    *dn = d.to_string();
+                                                }
+                                            }
+                                        }
+                                        Some("trace_start") | Some("arena_start") => {
+                                            gen_flag.store(true, Ordering::SeqCst);
+                                        }
+                                        Some("done") => {
+                                            gen_flag.store(false, Ordering::SeqCst);
+                                            if let Ok(mut st) = stats_ref.lock() {
+                                                if let Some(mh) = val.get("model_cache_hit").and_then(|b| b.as_bool()) {
+                                                    st.model_total += 1;
+                                                    if mh {
+                                                        st.model_hits += 1;
+                                                    }
+                                                }
+                                                if let Some(eh) = val.get("encode_cache_hit").and_then(|b| b.as_bool()) {
+                                                    st.encode_total += 1;
+                                                    if eh {
+                                                        st.encode_hits += 1;
+                                                    }
+                                                }
+                                                if let Some(obj) = val.as_object_mut() {
+                                                    obj.insert("cache_stats".to_string(), json!(st.clone()));
+                                                }
+                                            }
+                                        }
+                                        Some("arena_model_done") => {
+                                            if let Ok(mut st) = stats_ref.lock() {
+                                                if let Some(res) = val.get("result") {
+                                                    if let Some(mh) = res.get("model_cache_hit").and_then(|b| b.as_bool()) {
+                                                        st.model_total += 1;
+                                                        if mh {
+                                                            st.model_hits += 1;
+                                                        }
+                                                    }
+                                                    if let Some(eh) = res.get("encode_cache_hit").and_then(|b| b.as_bool()) {
+                                                        st.encode_total += 1;
+                                                        if eh {
+                                                            st.encode_hits += 1;
+                                                        }
+                                                    }
+                                                }
+                                                if let Some(obj) = val.as_object_mut() {
+                                                    obj.insert("cache_stats".to_string(), json!(st.clone()));
+                                                }
+                                            }
+                                        }
+                                        Some("cancelled") | Some("error") | Some("arena_complete") => {
+                                            gen_flag.store(false, Ordering::SeqCst);
+                                        }
+                                        _ => {}
+                                    }
+                                    let _ = app.emit("mlx-event", val);
+                                }
+                            }
+                        }
+
+                        // Worker stdout reached EOF — check if this was an unexpected crash vs intentional shutdown
+                        if epoch_ref.load(Ordering::SeqCst) == my_epoch {
+                            ready_flag.store(false, Ordering::SeqCst);
+                            gen_flag.store(false, Ordering::SeqCst);
+                            pid_ref.store(0, Ordering::SeqCst);
+                            if let Ok(mut sg) = stdin_ref.lock() {
+                                *sg = None;
+                            }
+                            let exit_code = child_ref
+                                .lock()
+                                .ok()
+                                .and_then(|mut cg| cg.take())
+                                .and_then(|mut c| c.wait().ok())
+                                .and_then(|st| st.code());
+
+                            // Brief pause to let stderr flush final traceback line
+                            thread::sleep(std::time::Duration::from_millis(60));
+                            let tail_str = tail_ref
+                                .lock()
+                                .ok()
+                                .map(|v| {
+                                    v.iter()
+                                        .rev()
+                                        .take(3)
+                                        .cloned()
+                                        .collect::<Vec<_>>()
+                                        .into_iter()
+                                        .rev()
+                                        .collect::<Vec<_>>()
+                                        .join(" | ")
+                                })
+                                .unwrap_or_default();
+
+                            let msg = match exit_code {
+                                Some(137) | Some(9) | None => "MLX 推理引擎进程意外断开（可能因统一内存峰值过高被系统终止）".to_string(),
+                                Some(code) => format!("MLX 推理引擎意外退出 (exit={})", code),
+                            };
+                            let _ = app.emit(
+                                "mlx-event",
+                                serde_json::json!({
+                                    "type": "engine_crashed",
+                                    "reason": "process_exited",
+                                    "exit_code": exit_code,
+                                    "stderr_tail": tail_str,
+                                    "message": msg,
+                                }),
+                            );
+                        }
+                    });
+                }
             }
             Err(err) => {
                 let _ = self.app_handle.emit(
                     "mlx-event",
                     serde_json::json!({
-                        "type": "error",
+                        "type": "engine_crashed",
+                        "reason": "spawn_failed",
                         "message": format!("启动 MLX 引擎失败: {}", err)
                     }),
                 );
@@ -710,6 +922,34 @@ impl MlxEngine {
     }
 
     pub fn send_command(&self, payload: &Value) -> Result<(), String> {
+        // Check if existing child died unexpectedly; auto-respawn once if .venv exists
+        let needs_respawn = {
+            let mut dead = false;
+            if let Ok(mut cg) = self.child_handle.lock() {
+                if let Some(child) = cg.as_mut() {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        dead = true;
+                    }
+                } else {
+                    dead = true;
+                }
+            }
+            dead
+        };
+
+        if needs_respawn {
+            let act = payload.get("action").and_then(|v| v.as_str());
+            if act == Some("ping") || act == Some("unload") {
+                if self.root_dir.join(".venv/bin/python3").is_file() && act == Some("ping") {
+                    self.spawn_worker();
+                } else {
+                    return Err("MLX 引擎未运行".to_string());
+                }
+            } else if self.root_dir.join(".venv/bin/python3").is_file() {
+                self.spawn_worker();
+            }
+        }
+
         let mut guard = self.stdin_tx.lock().map_err(|e| e.to_string())?;
         if let Some(stdin) = guard.as_mut() {
             let act = payload.get("action").and_then(|v| v.as_str());
@@ -722,10 +962,10 @@ impl MlxEngine {
                 .and_then(|_| stdin.flush())
                 .map_err(|e| {
                     self.is_generating.store(false, Ordering::SeqCst);
-                    format!("发送命令至 MLX 引擎失败: {}", e)
+                    format!("发送命令至 MLX 引擎失败（引擎可能已断开）: {}", e)
                 })
         } else {
-            Err("MLX 引擎未运行，请点击右上角「重置引擎」".to_string())
+            Err("MLX 引擎未运行，请点击页面顶部「一键重启引擎」或修复运行环境".to_string())
         }
     }
 
@@ -739,8 +979,10 @@ impl MlxEngine {
     }
 
     pub fn shutdown_worker(&self) {
+        self.worker_epoch.fetch_add(1, Ordering::SeqCst);
         self.cancel_video();
         self.cancel_download();
+        self.is_ready.store(false, Ordering::SeqCst);
         self.is_generating.store(false, Ordering::SeqCst);
         if let Ok(mut guard) = self.stdin_tx.lock() {
             if let Some(mut stdin) = guard.take() {
@@ -811,23 +1053,82 @@ impl MlxEngine {
         let pid = child.id();
         self.download_pid.store(pid, Ordering::SeqCst);
         let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         let app = self.app_handle.clone();
         let pid_ref = self.download_pid.clone();
+        let mid_for_err = model_id.clone();
+
+        let dl_err_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        if let Some(err) = stderr {
+            let tail_ref = dl_err_tail.clone();
+            thread::spawn(move || {
+                let reader = BufReader::new(err);
+                for line in reader.lines().map_while(Result::ok) {
+                    let clean = line.trim().to_string();
+                    if !clean.is_empty() {
+                        if let Ok(mut t) = tail_ref.lock() {
+                            t.push(clean);
+                            if t.len() > 6 {
+                                t.remove(0);
+                            }
+                        }
+                    }
+                }
+            });
+        }
 
         thread::spawn(move || {
+            let mut saw_terminal = false;
             if let Some(out) = stdout {
                 let reader = BufReader::new(out);
                 for line in reader.lines().map_while(Result::ok) {
                     let trimmed = line.trim();
                     if trimmed.starts_with('{') {
                         if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                            if matches!(
+                                val.get("type").and_then(|v| v.as_str()),
+                                Some("download_done") | Some("download_cancelled") | Some("download_error")
+                            ) {
+                                saw_terminal = true;
+                            }
                             let _ = app.emit("download-event", val);
                         }
                     }
                 }
             }
-            let _ = child.wait();
-            pid_ref.store(0, Ordering::SeqCst);
+            let status = child.wait().ok();
+            let was_active = pid_ref.swap(0, Ordering::SeqCst) > 0;
+            if !saw_terminal {
+                if !was_active {
+                    let _ = app.emit(
+                        "download-event",
+                        json!({
+                            "type": "download_cancelled",
+                            "model_id": mid_for_err,
+                            "message": "已暂停模型下载（已保留断点）"
+                        }),
+                    );
+                } else {
+                    let tail = dl_err_tail
+                        .lock()
+                        .ok()
+                        .and_then(|v| v.last().cloned())
+                        .unwrap_or_default();
+                    let code = status.and_then(|s| s.code()).unwrap_or(-1);
+                    let _ = app.emit(
+                        "download-event",
+                        json!({
+                            "type": "download_error",
+                            "model_id": mid_for_err,
+                            "message": if tail.is_empty() {
+                                format!("下载进程异常中断 (exit={})，已保留断点，可点击继续续传", code)
+                            } else {
+                                format!("下载中断: {}（已保留断点）", tail)
+                            }
+                        }),
+                    );
+                }
+            }
         });
         Ok(())
     }
@@ -878,12 +1179,21 @@ impl MlxEngine {
             return Err("当前已有视频正在渲染中，请等待完成或先点击停止".to_string());
         }
         let _ = self.send_command(&json!({"action": "unload"}));
-        let python_bin = self.root_dir.join(".venv-video/bin/python3");
+        let venv_vid_py = self.root_dir.join(".venv-video/bin/python3");
+        let venv_main_py = self.root_dir.join(".venv/bin/python3");
+        let python_bin = if venv_vid_py.is_file() {
+            venv_vid_py
+        } else if venv_main_py.is_file() && self.root_dir.join(".venv/bin/ltx-2-mlx").is_file() {
+            venv_main_py
+        } else {
+            return Err("未检测到本地视频推理环境 (.venv-video)，请确认已安装 LTX-2.3 视频运行依赖".to_string());
+        };
         let worker_script = self.root_dir.join("video_worker.py");
-        if !python_bin.is_file() || !worker_script.is_file() {
-            return Err("未找到视频推理环境 (.venv-video / video_worker.py)".to_string());
+        if !worker_script.is_file() {
+            return Err("未找到视频推理脚本 (video_worker.py)".to_string());
         }
 
+        let req_id_for_err = params.req_id.clone();
         let mut child = Command::new(&python_bin)
             .arg("-u")
             .arg(&worker_script)
@@ -919,25 +1229,83 @@ impl MlxEngine {
         }
 
         let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
         let app = self.app_handle.clone();
         let pid_ref = self.video_pid.clone();
         let vid_flag = self.is_video_generating.clone();
 
+        let vid_err_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        if let Some(err) = stderr {
+            let tail_ref = vid_err_tail.clone();
+            thread::spawn(move || {
+                let reader = BufReader::new(err);
+                for line in reader.lines().map_while(Result::ok) {
+                    let clean = line.trim().to_string();
+                    if !clean.is_empty() {
+                        if let Ok(mut t) = tail_ref.lock() {
+                            t.push(clean);
+                            if t.len() > 6 {
+                                t.remove(0);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         thread::spawn(move || {
+            let mut saw_terminal = false;
             if let Some(out) = stdout {
                 let reader = BufReader::new(out);
                 for line in reader.lines().map_while(Result::ok) {
                     let trimmed = line.trim();
                     if trimmed.starts_with('{') {
                         if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                            if matches!(
+                                val.get("type").and_then(|v| v.as_str()),
+                                Some("video_done") | Some("video_cancelled") | Some("video_error")
+                            ) {
+                                saw_terminal = true;
+                            }
                             let _ = app.emit("video-event", val);
                         }
                     }
                 }
             }
-            let _ = child.wait();
-            pid_ref.store(0, Ordering::SeqCst);
+            let status = child.wait().ok();
+            let was_active = pid_ref.swap(0, Ordering::SeqCst) > 0;
             vid_flag.store(false, Ordering::SeqCst);
+            if !saw_terminal {
+                if !was_active {
+                    let _ = app.emit(
+                        "video-event",
+                        json!({
+                            "type": "video_cancelled",
+                            "req_id": req_id_for_err,
+                            "message": "已停止当前视频生成"
+                        }),
+                    );
+                } else {
+                    let tail = vid_err_tail
+                        .lock()
+                        .ok()
+                        .and_then(|v| v.last().cloned())
+                        .unwrap_or_default();
+                    let code = status.and_then(|s| s.code()).unwrap_or(-1);
+                    let _ = app.emit(
+                        "video-event",
+                        json!({
+                            "type": "video_error",
+                            "req_id": req_id_for_err,
+                            "message": if tail.is_empty() {
+                                format!("视频推理进程异常退出 (exit={})，可能因显存不足或环境异常", code)
+                            } else {
+                                format!("视频进程异常退出: {}", tail)
+                            }
+                        }),
+                    );
+                }
+            }
         });
         Ok(())
     }
@@ -1003,6 +1371,11 @@ impl MlxEngine {
             .unwrap_or_else(|_| "Apple Silicon GPU".to_string());
         let mlx_env_ready = self.root_dir.join(".venv/bin/python3").is_file()
             && self.root_dir.join("mlx_worker.py").is_file();
+        let cache_stats = self
+            .cache_stats
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
         AppInfo {
             root_dir: self.root_dir.to_string_lossy().to_string(),
             models_dir: self.models_dir.to_string_lossy().to_string(),
@@ -1017,6 +1390,7 @@ impl MlxEngine {
             sessions: self.sessions_store.load_or_migrate(),
             videos: self.list_videos(),
             catalog: self.query_catalog(),
+            cache_stats,
         }
     }
 

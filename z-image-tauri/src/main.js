@@ -66,6 +66,77 @@ const VIDEO_PHASES_META = [
   { id: "ffmpeg_mux", label: "6. MP4" },
 ];
 
+const DRAFT_SESSION_TITLES = new Set(["新对话", "新模型 PK", "新视频创作"]);
+
+function getDraftTitleForMode(mode) {
+  if (mode === "arena") return "新模型 PK";
+  if (mode === "video") return "新视频创作";
+  return "新对话";
+}
+
+function getSessionKindForMode(mode) {
+  if (mode === "arena") return "arena";
+  if (mode === "video") return "video";
+  return null;
+}
+
+function getSessionLockedMode(s) {
+  if (!s || !Array.isArray(s.messages) || s.messages.length === 0) return null;
+  if (isArenaSession(s)) return "arena";
+  if (isVideoSession(s)) return "video";
+  return "chat";
+}
+
+function prepareCrossModeSession(targetMode) {
+  const cur = getActiveSession();
+  const lockedMode = getSessionLockedMode(cur);
+  const targetKind = getSessionKindForMode(targetMode);
+  const targetTitle = getDraftTitleForMode(targetMode);
+
+  if (!lockedMode) {
+    if (cur) {
+      cur.session_kind = targetKind;
+      if (DRAFT_SESSION_TITLES.has(cur.title)) {
+        cur.title = targetTitle;
+      }
+      if (targetMode !== "chat") setRefImage(null);
+      renderSessionList();
+      if (targetMode === "chat") renderChatFeed(false);
+    }
+    return;
+  }
+
+  if (lockedMode === targetMode) return;
+
+  sidebarView = "active";
+  let draft = sessions.find((s) => !s.archived && s.messages.length === 0);
+  if (draft) {
+    draft.session_kind = targetKind;
+    draft.title = targetTitle;
+    activeSessionId = draft.id;
+  } else {
+    const now = Date.now();
+    draft = {
+      id: `sess_${now}`,
+      title: targetTitle,
+      created_at_ms: now,
+      updated_at_ms: now,
+      messages: [],
+      session_kind: targetKind,
+      archived: false,
+      archived_at_ms: null,
+    };
+    sessions.unshift(draft);
+    activeSessionId = draft.id;
+  }
+  if (targetMode !== "chat") setRefImage(null);
+  inspectedImagePath = null;
+  resetActiveTrace();
+  saveUiSnapshot();
+  renderSessionList();
+  renderChatFeed(false);
+}
+
 function isArenaSession(s) {
   if (!s) return false;
   if (s.session_kind === "arena") return true;
@@ -193,6 +264,318 @@ function updateEngineStatus(dotClass, text) {
   if (txt && text != null) txt.textContent = text;
 }
 
+// ==================== 全链路容错诊断、引擎自愈横幅 & 回退恢复辅助 ====================
+function showEngineFaultBanner({ title, desc, showEnvRepair = false } = {}) {
+  const banner = $("engineFaultBanner");
+  if (!banner) return;
+  if ($("efbTitle") && title) $("efbTitle").textContent = title;
+  if ($("efbDesc") && desc) $("efbDesc").textContent = desc;
+  if ($("efbEnvRepairBtn")) $("efbEnvRepairBtn").hidden = !showEnvRepair;
+  banner.hidden = false;
+}
+
+function hideEngineFaultBanner() {
+  const banner = $("engineFaultBanner");
+  if (banner) banner.hidden = true;
+}
+
+function diagnoseFaultReason(rawReason, status = "error", mode = "chat") {
+  const raw = String(rawReason || "").trim();
+  const low = raw.toLowerCase();
+
+  if (status === "cancelled") {
+    return {
+      headline: mode === "video" ? "已手动停止视频渲染" : "已手动停止本次生成",
+      detail: "",
+      hint: "可直接按原参数原地重试，或删掉本轮记录（原提示词会自动回填到输入框方便你修改重来）。",
+      smartAction: null,
+    };
+  }
+
+  if (status === "interrupted" && !raw) {
+    return {
+      headline: mode === "video" ? "上次退出时视频尚未渲染完成" : "上次应用退出时推理尚未完成",
+      detail: "",
+      hint: "已完整保留当时的会话上下文，可点击「原地重试」继续出图，或删掉此轮回填提示词重新开始。",
+      smartAction: null,
+    };
+  }
+
+  if (/尚未下载|未下载|not installed|model_path/.test(raw)) {
+    return {
+      headline: "所需本地模型权重尚未就绪",
+      detail: raw,
+      hint: "请先在右侧模型库下载对应模型权重，完成后即可直接原地重试。",
+      smartAction: "open_models",
+    };
+  }
+
+  if (/参考底图不存在|no such file.*paste_|reference image/i.test(raw)) {
+    return {
+      headline: "引用的本地参考图片已不存在",
+      detail: raw,
+      hint: "原参考图可能已被移动或删除，可一键清除失效参考图后重新发送。",
+      smartAction: "clear_ref",
+    };
+  }
+
+  if (/\.venv-video|未找到本地 Python|未检测到本地.*环境|env_missing/.test(raw)) {
+    return {
+      headline: "本地 Python / MLX 推理环境未就绪",
+      detail: raw,
+      hint: mode === "video"
+        ? "本地视频环境 (.venv-video) 尚未就绪，也可删掉此轮切回生图模式。"
+        : "可点击「修复运行环境」自动重建本地 .venv 依赖。",
+      smartAction: "repair_env",
+    };
+  }
+
+  if (/引擎未运行|引擎已断开|意外退出|意外断开|broken pipe|eof|发送命令至 mlx 引擎失败/i.test(raw)) {
+    return {
+      headline: "本地 MLX 推理引擎连接已断开",
+      detail: raw,
+      hint: "请先点击「重启引擎」拉起后台常驻进程，恢复就绪后即可原地重试。",
+      smartAction: "restart_engine",
+    };
+  }
+
+  if (/memory|oom|137|bad_alloc|metal|insufficient/i.test(low)) {
+    return {
+      headline: "统一内存峰值不足导致推理中断",
+      detail: raw,
+      hint: mode === "video"
+        ? "建议删掉此轮回填提示词后，将帧数调低至 49 帧或开启自动释放生图显存再试。"
+        : "建议删掉此轮回填提示词后，将画幅调回 1024×1024 或改用 4-bit 轻量模型再试。",
+      smartAction: "restart_engine",
+    };
+  }
+
+  return {
+    headline: mode === "video" ? "本次视频渲染未能完成" : "本次生成遇到异常",
+    detail: raw || "推理进程返回异常状态",
+    hint: "可尝试原地重新生成，或删掉本轮记录回填提示词修改后再试。",
+    smartAction: null,
+  };
+}
+
+function buildSmartRecoveryBtnHtml(smartAction) {
+  if (smartAction === "open_models") {
+    return `<button type="button" class="rec-action-btn" data-recover-open-models="1">↓ 打开模型库</button>`;
+  }
+  if (smartAction === "restart_engine") {
+    return `<button type="button" class="rec-action-btn" data-recover-restart-engine="1">⚡ 重启引擎</button>`;
+  }
+  if (smartAction === "clear_ref") {
+    return `<button type="button" class="rec-action-btn" data-recover-clear-ref="1">清除失效参考图</button>`;
+  }
+  if (smartAction === "repair_env") {
+    return `<button type="button" class="rec-action-btn" data-recover-repair-env="1">修复运行环境</button>`;
+  }
+  return "";
+}
+
+async function abortHungTasksOnEngineFault(reasonText = "MLX 推理引擎已重置或意外断开") {
+  let touched = false;
+
+  if (pendingGen) {
+    const sess = sessions.find((s) => s.id === pendingGen.sessionId);
+    const msg = sess?.messages.find((m) => m.id === pendingGen.msgId);
+    if (msg) {
+      msg.status = "error";
+      msg.badge_text = reasonText;
+      touched = true;
+    }
+    liveTrace = null;
+    inspectingLive = false;
+    cleanupPending();
+    setSendingState(false);
+  }
+
+  if (pendingArena) {
+    const ctx = getPendingArenaMsg();
+    if (ctx) {
+      ctx.msg.status = "error";
+      for (const r of ctx.msg.arena_results || []) {
+        if (r.status === "running") {
+          r.status = "failed";
+          r.badge_text = reasonText;
+        } else if (r.status === "queued") {
+          r.status = "interrupted";
+          r.badge_text = "前序引擎断开未执行";
+        }
+      }
+      touched = true;
+    }
+    cleanupPendingArena();
+  }
+
+  if (pendingVideo) {
+    const ctx = getPendingVideoMsg();
+    if (ctx) {
+      ctx.msg.status = "error";
+      ctx.msg.badge_text = reasonText;
+      touched = true;
+    }
+    cleanupPendingVideo();
+  }
+
+  studioApi?.forceResetBusyStates?.();
+  syncUnifiedSendBtn();
+
+  if (touched) {
+    await persistSessions();
+    renderSessionList();
+    renderChatFeed(false);
+  }
+}
+
+async function restartEngineCleanly() {
+  const btn = $("efbRestartBtn");
+  if (btn) btn.disabled = true;
+  await abortHungTasksOnEngineFault("手动重启引擎中断了未完成任务");
+  updateEngineStatus("status-dot", "正在重启 MLX 引擎...");
+  try {
+    await invoke("restart_engine");
+    await studioApi?.refreshCatalog?.();
+    hideEngineFaultBanner();
+    showToast("正在重新拉起 MLX 常驻推理引擎...");
+  } catch (err) {
+    showToast("重启引擎失败: " + err, true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function discardTurnAndRestorePrompt(sess, assistMsgId) {
+  if (!sess || !assistMsgId) return;
+  if (isGenerating || pendingArena || pendingVideo) {
+    showToast("当前有任务正在运行，请先停止后再清理记录", true);
+    return;
+  }
+  const idx = sess.messages.findIndex((m) => m.id === assistMsgId);
+  if (idx < 0) return;
+  const assistMsg = sess.messages[idx];
+  const prevMsg = idx > 0 && sess.messages[idx - 1]?.role === "user" ? sess.messages[idx - 1] : null;
+  const restoredPrompt = (prevMsg?.prompt || assistMsg?.prompt || "").trim();
+
+  if (prevMsg) {
+    sess.messages.splice(idx - 1, 2);
+  } else {
+    sess.messages.splice(idx, 1);
+  }
+  sess.updated_at_ms = Date.now();
+
+  if (restoredPrompt && $("promptInput")) {
+    $("promptInput").value = restoredPrompt;
+  }
+  if (assistMsg.kind === "video") {
+    if (assistMsg.ref_image) {
+      studioApi?.setVideoRefImage(assistMsg.ref_image, assistMsg.ref_strength ?? null);
+    }
+  } else if (assistMsg.kind !== "arena" && assistMsg.ref_image) {
+    setRefImage(assistMsg.ref_image, assistMsg.ref_strength ?? cfg.ref_strength);
+  }
+
+  // 若删除后该会话回到 0 条消息，自动回退为空对话解锁态，允许用户改参数、换模型或直接切模式！
+  if (sess.messages.length === 0) {
+    const curMode = studioApi?.getCurrentMode() || "chat";
+    sess.session_kind = getSessionKindForMode(curMode);
+    sess.title = getDraftTitleForMode(curMode);
+    inspectedImagePath = null;
+    resetActiveTrace();
+    await persistSessions();
+    saveUiSnapshot();
+    renderSessionList();
+    renderChatFeed(false);
+    studioApi?.switchMode(curMode, { fromSessionSync: true });
+    studioApi?.syncModeLockUI?.();
+    $("promptInput")?.focus();
+    showToast("已清除失败记录并回填提示词，可自由调整参数或切换模式");
+    return;
+  }
+
+  await persistSessions();
+  saveUiSnapshot();
+  renderSessionList();
+  renderChatFeed(false);
+  studioApi?.syncModeLockUI?.();
+  $("promptInput")?.focus();
+  showToast("已移除该轮失败记录，原提示词已回填至输入框");
+}
+
+async function retryArenaSubsetInPlace(sess, msg, targetModelIds = null) {
+  if (!sess || !msg || !Array.isArray(msg.arena_results)) return;
+  if (isGenerating || pendingArena || pendingVideo) {
+    showToast("当前已有推理任务正在运行，请先等待或停止", true);
+    return;
+  }
+
+  const subset =
+    Array.isArray(targetModelIds) && targetModelIds.length > 0
+      ? targetModelIds
+      : msg.arena_results.map((r) => r.model_id);
+
+  const subsetSet = new Set(subset);
+  for (const r of msg.arena_results) {
+    if (subsetSet.has(r.model_id)) {
+      r.status = "queued";
+      r.stopped_percent = 4;
+      r._percent = 4;
+      r.badge_text = "等待串行补跑...";
+      if (!targetModelIds) {
+        r.image_path = null;
+        r.filename = null;
+        r.partial_preview_b64 = null;
+        r.elapsed_sec = null;
+        r.ttft_ms = null;
+      }
+    }
+  }
+
+  msg.status = "generating";
+  sess.updated_at_ms = Date.now();
+  await persistSessions();
+
+  const reqId = `arena_retry_${Date.now()}_${reqCounter++}`;
+  cleanupPendingArena();
+  pendingArena = {
+    reqId,
+    sessionId: sess.id,
+    msgId: msg.id,
+    startMs: Date.now(),
+    timerId: setInterval(() => {
+      if (!pendingArena) return;
+      const lbl = $("liveArenaElapsed");
+      if (lbl) lbl.textContent = `${((Date.now() - pendingArena.startMs) / 1000).toFixed(1)}s`;
+    }, 250),
+  };
+
+  renderSessionList();
+  renderChatFeed(false);
+
+  const started = await studioApi?.runArenaSubset({
+    reqId,
+    models: subset,
+    prompt: msg.prompt,
+    width: msg.width || cfg.width,
+    height: msg.height || cfg.height,
+    seed: msg.seed != null ? msg.seed : -1,
+  });
+
+  if (!started) {
+    cleanupPendingArena();
+    msg.status = "error";
+    for (const r of msg.arena_results) {
+      if (subsetSet.has(r.model_id) && r.status === "queued") {
+        r.status = "failed";
+      }
+    }
+    await persistSessions();
+    renderSessionList();
+    renderChatFeed(false);
+  }
+}
+
 function getModelDisplayName(modelId) {
   const id = modelId || "z-image-turbo";
   const found = modelCatalog.find((m) => m.id === id);
@@ -235,6 +618,10 @@ function selectImageModel(modelId, quantOverride = null) {
   syncComposerDisplay();
   renderModelPopover(modelCatalog);
   studioApi?.renderModelsView();
+  const curSess = getActiveSession();
+  if (!curSess || curSess.messages.length === 0) {
+    renderChatFeed(false);
+  }
   return true;
 }
 
@@ -328,6 +715,149 @@ function createEmptyTrace() {
     ttft_ms: null,
     stepFrames: [],
   };
+}
+
+// 本机历史累计缓存命中统计（启动时从 outputs/traces/*.trace.jsonl 聚合，每轮生图实时累加）
+const cacheStats = {
+  model_hits: 0,
+  model_total: 0,
+  encode_hits: 0,
+  encode_total: 0,
+};
+let tokenDetailExpanded = false;
+let engineIdleUnloaded = false;
+
+function syncCacheStats(incoming) {
+  if (!incoming || typeof incoming !== "object") return;
+  if (typeof incoming.model_hits === "number") cacheStats.model_hits = incoming.model_hits;
+  if (typeof incoming.model_total === "number") cacheStats.model_total = incoming.model_total;
+  if (typeof incoming.encode_hits === "number") cacheStats.encode_hits = incoming.encode_hits;
+  if (typeof incoming.encode_total === "number") cacheStats.encode_total = incoming.encode_total;
+}
+
+function formatModelCacheRateText() {
+  if (!cacheStats.model_total) return "累计命中率 —";
+  const pct = ((cacheStats.model_hits / cacheStats.model_total) * 100).toFixed(1);
+  return `累计命中率 <strong>${pct}%</strong> (${cacheStats.model_hits}/${cacheStats.model_total})`;
+}
+
+function formatCacheTooltipText() {
+  const mPct = cacheStats.model_total
+    ? `${((cacheStats.model_hits / cacheStats.model_total) * 100).toFixed(1)}% (${cacheStats.model_hits}/${cacheStats.model_total})`
+    : "暂无记录";
+  const ePct = cacheStats.encode_total
+    ? `${((cacheStats.encode_hits / cacheStats.encode_total) * 100).toFixed(1)}% (${cacheStats.encode_hits}/${cacheStats.encode_total})`
+    : "暂无记录";
+  return `模型权重热缓存累计命中率: ${mPct} · 提示词编码缓存累计命中率: ${ePct}`;
+}
+
+function formatVisibleTokenPiece(raw) {
+  const s = String(raw ?? "");
+  if (!s) return "∅";
+  if (/^\s+$/.test(s)) {
+    return s.replaceAll("\n", "↵").replaceAll("\t", "⇥").replaceAll(" ", "␣");
+  }
+  return s.replaceAll("\n", "↵");
+}
+
+/**
+ * 从 tokenize Span 中提取纯净的用户 Query 分词切片与词表 ID（同时无缝兼容新版 query_tokens 与历史旧版 tokens）。
+ */
+function extractQueryTokenizerData(tokenizeSpan) {
+  if (!tokenizeSpan || !tokenizeSpan.attributes) return null;
+  const attrs = tokenizeSpan.attributes;
+  const queryText =
+    attrs.query_text ||
+    activeTrace?.meta?.effective_prompt ||
+    activeTrace?.meta?.prompt ||
+    "";
+  const family =
+    attrs.tokenizer_family ||
+    activeTrace?.summary?.tokenizer_family ||
+    (tokenizeSpan.name?.includes("vl") ? "Qwen3-VL" : "Qwen3-4B");
+
+  if (Array.isArray(attrs.query_tokens) && attrs.query_tokens.length > 0) {
+    return {
+      family,
+      tokenizerClass: attrs.tokenizer_class || "Qwen2TokenizerFast",
+      queryText,
+      queryTokenCount: attrs.query_token_count || attrs.query_tokens.length,
+      totalTokens: attrs.token_count ?? null,
+      templateTokens: attrs.template_token_count ?? null,
+      maxTokens: attrs.max_tokens ?? 512,
+      truncated: Boolean(attrs.query_tokens_truncated),
+      items: attrs.query_tokens.map((t, i) => ({
+        idx: t.idx ?? i,
+        id: t.id,
+        text: String(t.text ?? ""),
+        start: typeof t.start === "number" ? t.start : null,
+        end: typeof t.end === "number" ? t.end : null,
+        part: t.part || null,
+      })),
+    };
+  }
+
+  // 兼容旧版落盘 .trace.jsonl：剥离前导 <|im_start|>user\n 与尾部 <|im_end|>... 还原用户 Query 分词与字符偏移
+  if (Array.isArray(attrs.tokens) && attrs.tokens.length > 0) {
+    const rawList = attrs.tokens;
+    let startIdx = 0;
+    if (
+      rawList[0]?.text === "<|im_start|>" &&
+      (rawList[1]?.text === "user" || rawList[1]?.text === "system")
+    ) {
+      startIdx = rawList[2]?.text === "\n" ? 3 : 2;
+    }
+    const stripped = [];
+    for (let i = startIdx; i < rawList.length; i++) {
+      const tk = rawList[i];
+      if (!tk) continue;
+      const tx = String(tk.text ?? "");
+      if (tx === "<|im_end|>" || tx === "<|endoftext|>" || tx.startsWith("<|im_")) {
+        break;
+      }
+      stripped.push(tk);
+    }
+
+    let cursor = 0;
+    const items = stripped.map((tk, idx) => {
+      const tx = String(tk.text ?? "");
+      let s = null;
+      let e = null;
+      if (tx && queryText && !tx.includes("\ufffd")) {
+        const pos = queryText.indexOf(tx, cursor);
+        if (pos !== -1 && pos <= cursor + 6) {
+          s = pos;
+          e = pos + tx.length;
+          cursor = e;
+        }
+      }
+      return {
+        idx,
+        id: tk.id,
+        text: tx,
+        start: s,
+        end: e,
+        part: null,
+      };
+    });
+
+    if (items.length > 0) {
+      return {
+        family,
+        tokenizerClass: attrs.tokenizer_class || "Qwen2TokenizerFast",
+        queryText,
+        queryTokenCount: items.length,
+        totalTokens: attrs.token_count ?? null,
+        templateTokens:
+          attrs.token_count != null ? Math.max(0, attrs.token_count - items.length) : null,
+        maxTokens: attrs.max_tokens ?? 512,
+        truncated: Boolean(attrs.tokens_truncated),
+        items,
+      };
+    }
+  }
+
+  return null;
 }
 
 const $ = (id) => document.getElementById(id);
@@ -1020,6 +1550,8 @@ async function archiveSession(sid) {
       inspectedImagePath = null;
       resetActiveTrace();
       renderChatFeed();
+      studioApi?.switchMode("chat", { fromSessionSync: true });
+      studioApi?.syncModeLockUI?.();
     }
   }
   showToast(`已归档「${sess.title}」，可在左下角「已归档」恢复`);
@@ -1104,16 +1636,17 @@ function selectSession(sessionId, autoAttachLatest = false, forceReload = false,
     const curSess = getActiveSession();
     if (syncMode && studioApi && curSess) {
       if (isArenaSession(curSess) && curSess.messages.length > 0) {
-        studioApi.switchMode("arena", { showConversation: true });
+        studioApi.switchMode("arena", { showConversation: true, fromSessionSync: true });
       } else if (isVideoSession(curSess) && curSess.messages.length > 0) {
-        studioApi.switchMode("video", { showConversation: true });
+        studioApi.switchMode("video", { showConversation: true, fromSessionSync: true });
       } else if (curSess.session_kind === "video" && curSess.messages.length === 0) {
-        studioApi.switchMode("video");
+        studioApi.switchMode("video", { fromSessionSync: true });
       } else if (curSess.session_kind === "arena" && curSess.messages.length === 0) {
-        studioApi.switchMode("arena");
+        studioApi.switchMode("arena", { fromSessionSync: true });
       } else if (studioApi.getCurrentMode() !== "chat") {
-        studioApi.switchMode("chat");
+        studioApi.switchMode("chat", { fromSessionSync: true });
       }
+      studioApi.syncModeLockUI?.();
     }
     return;
   }
@@ -1128,21 +1661,23 @@ function selectSession(sessionId, autoAttachLatest = false, forceReload = false,
     inspectingLive = false;
     setRefImage(null);
     resetActiveTrace();
+    studioApi?.syncModeLockUI?.();
     return;
   }
 
   if (syncMode && studioApi) {
     if (isArenaSession(sess) && sess.messages.length > 0) {
-      studioApi.switchMode("arena", { showConversation: true });
+      studioApi.switchMode("arena", { showConversation: true, fromSessionSync: true });
     } else if (sess.session_kind === "arena" && sess.messages.length === 0) {
-      studioApi.switchMode("arena");
+      studioApi.switchMode("arena", { fromSessionSync: true });
     } else if (isVideoSession(sess) && sess.messages.length > 0) {
-      studioApi.switchMode("video", { showConversation: true });
+      studioApi.switchMode("video", { showConversation: true, fromSessionSync: true });
     } else if (sess.session_kind === "video" && sess.messages.length === 0) {
-      studioApi.switchMode("video");
+      studioApi.switchMode("video", { fromSessionSync: true });
     } else {
-      studioApi.switchMode("chat");
+      studioApi.switchMode("chat", { fromSessionSync: true });
     }
+    studioApi.syncModeLockUI?.();
   }
 
   const latestImgMsg = [...sess.messages].reverse().find((m) => m.image_path);
@@ -1180,9 +1715,6 @@ function createNewSession() {
   const curMode = studioApi?.getCurrentMode() || "chat";
   const stayArena = curMode === "arena";
   const stayVideo = curMode === "video";
-  if (studioApi && !stayArena && !stayVideo && curMode !== "chat") {
-    studioApi.switchMode("chat");
-  }
   sidebarView = "active";
   const targetKind = stayArena ? "arena" : stayVideo ? "video" : null;
   const targetTitle = stayArena ? "新模型 PK" : stayVideo ? "新视频创作" : "新对话";
@@ -1193,8 +1725,8 @@ function createNewSession() {
     renderSessionList();
     selectSession(existingEmpty.id, false, true, false);
     setRefImage(null);
-    if (stayArena) studioApi?.switchMode("arena");
-    else if (stayVideo) studioApi?.switchMode("video");
+    studioApi?.switchMode(stayArena ? "arena" : stayVideo ? "video" : "chat", { fromSessionSync: true });
+    studioApi?.syncModeLockUI?.();
     $("promptInput").focus();
     return;
   }
@@ -1216,8 +1748,8 @@ function createNewSession() {
   resetActiveTrace();
   renderSessionList();
   renderChatFeed();
-  if (stayArena) studioApi?.switchMode("arena");
-  else if (stayVideo) studioApi?.switchMode("video");
+  studioApi?.switchMode(stayArena ? "arena" : stayVideo ? "video" : "chat", { fromSessionSync: true });
+  studioApi?.syncModeLockUI?.();
   $("promptInput").focus();
 }
 
@@ -1374,6 +1906,12 @@ function syncSelectedSpanRow() {
       const next = body.querySelector(`.wf-row[data-span-id="${CSS.escape(activeTrace.selectedSpanId)}"]`);
       next?.classList.add("selected");
     }
+  }
+  const selSp = activeTrace.selectedSpanId ? activeTrace.spans.get(activeTrace.selectedSpanId) : null;
+  if (selSp?.kind === "tokenize" && !tokenDetailExpanded) {
+    tokenDetailExpanded = true;
+    renderTracingPanel();
+    return;
   }
   renderSpanInspector(activeTrace.selectedSpanId);
 }
@@ -1623,11 +2161,18 @@ function buildArenaCellInnerHtml(msgId, item, fastestModelId, revealFresh = fals
       </div>
     `;
   } else {
+    const isCellIncomplete =
+      item.status === "failed" || item.status === "cancelled" || item.status === "interrupted";
     const emptyText =
-      item.status === "failed" || item.status === "cancelled" || item.status === "interrupted"
-        ? "此模型未完成本次同题对比"
+      item.status === "failed"
+        ? item.badge_text || "此模型未完成本次同题对比"
+        : item.status === "cancelled" || item.status === "interrupted"
+        ? item.badge_text || "已手动停止或前序中断"
         : "排队等待 32GB 显存串行切换...";
-    stageHtml = `<div class="arena-cell-empty">${escapeHtml(emptyText)}</div>`;
+    const cellRetryBtn = isCellIncomplete
+      ? `<button type="button" class="rec-action-btn rec-btn-xs" data-retry-arena-cell="${escapeHtml(msgId)}|${escapeHtml(item.model_id)}">↻ 单独补跑</button>`
+      : "";
+    stageHtml = `<div class="arena-cell-empty"><span>${escapeHtml(emptyText)}</span>${cellRetryBtn}</div>`;
   }
 
   const metricParts = [];
@@ -1688,6 +2233,8 @@ function buildArenaMessageCardHtml(msg) {
   const results = Array.isArray(msg.arena_results) ? msg.arena_results : [];
   const total = results.length || (msg.arena_models?.length || 0);
   const doneCount = results.filter((r) => r.status === "done").length;
+  const incompleteItems = results.filter((r) => r.status !== "done");
+  const incompleteCount = incompleteItems.length;
   const isLive = Boolean(pendingArena && pendingArena.msgId === msg.id);
   const fastestId = findFastestArenaModelId(results);
 
@@ -1704,7 +2251,42 @@ function buildArenaMessageCardHtml(msg) {
 
   const rightStatus = isLive
     ? `<span class="arena-msg-live-pill mono-val" id="liveArenaHeadStatus"><span class="gbp-live-dot"></span><span>PK ${doneCount}/${total} · <span id="liveArenaElapsed">${((Date.now() - pendingArena.startMs) / 1000).toFixed(1)}s</span></span></span>`
-    : `<span class="arena-msg-done-pill mono-val">${doneCount}/${total} 完成${msg.elapsed_sec != null ? ` · ${msg.elapsed_sec}s` : ""}</span>`;
+    : `<span class="arena-msg-done-pill ${incompleteCount > 0 ? "is-partial" : ""} mono-val">${doneCount}/${total} 完成${msg.elapsed_sec != null ? ` · ${msg.elapsed_sec}s` : ""}</span>`;
+
+  let recoveryBarHtml = "";
+  if (!isLive && incompleteCount > 0) {
+    const firstErr = incompleteItems.find((r) => r.status === "failed" && r.badge_text)?.badge_text || "";
+    const diag = firstErr ? diagnoseFaultReason(firstErr, "error", "arena") : null;
+    const recTitle =
+      doneCount === 0
+        ? `本轮 ${total} 款模型均未完成`
+        : `有 ${incompleteCount} 款模型未完成本轮对比`;
+    const recSub =
+      diag?.detail
+        ? `${diag.detail} · ${diag.hint}`
+        : doneCount > 0
+        ? "可仅补跑未完成的模型（保留已出图结果），或删掉本轮回填提示词重新选择。"
+        : "可原地重新运行本轮对比，或删掉此轮回填提示词重新调整参数或切换模式。";
+
+    recoveryBarHtml = `
+      <div class="arena-recovery-bar">
+        <div class="arb-copy">
+          <div class="arb-title">${escapeHtml(recTitle)}</div>
+          <div class="arb-sub">${escapeHtml(recSub)}</div>
+        </div>
+        <div class="arb-actions">
+          ${
+            doneCount > 0
+              ? `<button type="button" class="rec-action-btn rec-btn-primary" data-retry-arena-failed="${escapeHtml(msg.id)}">↻ 仅补跑未完成 (${incompleteCount})</button>
+                 <button type="button" class="rec-action-btn" data-retry-arena-inplace="${escapeHtml(msg.id)}">全部重跑</button>`
+              : `<button type="button" class="rec-action-btn rec-btn-primary" data-retry-arena-inplace="${escapeHtml(msg.id)}">↻ 原地重试本轮</button>`
+          }
+          ${diag ? buildSmartRecoveryBtnHtml(diag.smartAction) : ""}
+          <button type="button" class="rec-action-btn rec-btn-ghost" data-discard-turn="${escapeHtml(msg.id)}">⌫ 删掉此轮，回填重来</button>
+        </div>
+      </div>
+    `;
+  }
 
   return `
     <article class="msg-arena-card ${isLive ? "is-live" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-arena-msg="1">
@@ -1718,13 +2300,22 @@ function buildArenaMessageCardHtml(msg) {
           ${rightStatus}
           ${
             !isLive
-              ? `<button type="button" class="btn-icon-action" data-retry-arena-msg="${escapeHtml(msg.id)}" data-tip="按同题模型再 PK 一次" aria-label="再 PK 一次">
+              ? `<button type="button" class="btn-icon-action" data-retry-arena-msg="${escapeHtml(msg.id)}" data-tip="${incompleteCount > 0 ? "原地重新运行本轮 PK" : "按同题模型再 PK 一次"}" aria-label="再 PK 一次">
                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
-                 </button>`
+                 </button>
+                 ${
+                   incompleteCount > 0
+                     ? `<button type="button" class="btn-icon-action" data-discard-turn="${escapeHtml(msg.id)}" data-tip="删掉此轮并回填提示词" aria-label="删掉此轮">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+                        </button>`
+                     : ""
+                 }`
               : ""
           }
         </div>
       </div>
+
+      ${recoveryBarHtml}
 
       <div class="arena-msg-grid">
         ${results
@@ -1889,10 +2480,20 @@ function buildVideoMessageCardHtml(msg) {
     `;
   } else {
     const fallbackPrev = msg.partial_preview_b64 || (msg.ref_image ? assetUrl(msg.ref_image) : "");
+    const vDiag = diagnoseFaultReason(msg.badge_text, msg.status || "error", "video");
     bodyHtml = `
       <div class="video-msg-incomplete">
         ${fallbackPrev ? `<img class="video-msg-live-img is-dim" src="${fallbackPrev}" alt="" />` : ""}
-        <div class="video-incomplete-note">${escapeHtml(msg.badge_text || "本次视频渲染未完成，可点击右下角重试图标按原参数重新生成。")}</div>
+        <div class="inline-recovery-box">
+          <div class="irb-title">${escapeHtml(vDiag.headline)}</div>
+          ${vDiag.detail ? `<div class="irb-reason mono-val">${escapeHtml(vDiag.detail)}</div>` : ""}
+          <div class="irb-hint">${escapeHtml(vDiag.hint)}</div>
+          <div class="irb-actions">
+            <button type="button" class="rec-action-btn rec-btn-primary" data-retry-video-msg="${escapeHtml(msg.id)}">↻ 原地重新渲染</button>
+            ${buildSmartRecoveryBtnHtml(vDiag.smartAction)}
+            <button type="button" class="rec-action-btn" data-discard-turn="${escapeHtml(msg.id)}">⌫ 删掉此轮，回填重来</button>
+          </div>
+        </div>
       </div>
     `;
   }
@@ -1930,9 +2531,16 @@ function buildVideoMessageCardHtml(msg) {
           <button type="button" class="btn-icon-action btn-icon-xs" data-video-seed="${escapeHtml(msg.id)}" data-tip="${msg.seed != null ? `锁定视频种子 ${escapeHtml(String(msg.seed))}` : "锁定视频种子"}" aria-label="锁定视频种子" ${msg.seed != null ? "" : "disabled"}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
           </button>
-          <button type="button" class="btn-icon-action btn-icon-xs" data-retry-video-msg="${escapeHtml(msg.id)}" data-tip="再生成一次" aria-label="再生成一次" ${isLive ? "disabled" : ""}>
+          <button type="button" class="btn-icon-action btn-icon-xs" data-retry-video-msg="${escapeHtml(msg.id)}" data-tip="${isIncomplete ? "原地重新渲染" : "再生成一次"}" aria-label="再生成一次" ${isLive ? "disabled" : ""}>
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
           </button>
+          ${
+            isIncomplete
+              ? `<button type="button" class="btn-icon-action btn-icon-xs" data-discard-turn="${escapeHtml(msg.id)}" data-tip="删掉此轮并回填提示词" aria-label="删掉此轮">
+                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
+                 </button>`
+              : ""
+          }
         </div>
       </div>
     </article>
@@ -1990,16 +2598,25 @@ function renderChatFeed(scrollToBottom = true) {
   const sess = getActiveSession();
 
   if (!sess || (sess.messages.length === 0 && !(pendingGen && pendingGen.sessionId === sess.id))) {
+    const curMeta = modelCatalog.find((m) => m.id === cfg.model_id);
+    const curVis = getModelVisual(cfg.model_id);
+    const curModelTitle = curVis.title || curMeta?.name || "Z-Image-Turbo 4-bit (6B)";
+    const curModelSpec = [
+      curMeta?.quant_label || `${cfg.quantize}-bit MLX`,
+      `${cfg.steps} 步`,
+      curMeta?.supports_img2img !== false ? "支持图生图" : "文生图",
+    ].join(" · ");
     stageChat.innerHTML = `
       <div class="chat-welcome">
-        <svg class="welcome-emblem" viewBox="0 0 44 44" fill="none">
-          <rect x="2" y="2" width="40" height="40" rx="10" fill="#18191E" stroke="#2D2F3A" stroke-width="1.5"/>
-          <path d="M12 30L24.5 13.5H30L17.5 30H12Z" fill="#CC0000"/>
-          <path d="M23 30L30 20.5H33.5L26.5 30H23Z" fill="#E5483F" opacity="0.65"/>
-        </svg>
+        <button type="button" class="welcome-model-pill" data-welcome-pick-model="1" title="点击切换当前生图模型">
+          ${renderModelBadgeHtml(cfg.model_id, "xs")}
+          <span class="wmp-name">${escapeHtml(curModelTitle)}</span>
+          <span class="wmp-sep">·</span>
+          <span class="wmp-spec mono-val">${escapeHtml(curModelSpec)}</span>
+        </button>
         <div class="welcome-title">Corse · 对话式本地生图</div>
         <div class="welcome-desc">
-          在底部输入中文描述直接出图；出图后可直接围绕当前图片继续多轮对话修改，或切换「模型 PK」在同一对话内并排横评多款模型。
+          新对话发送前可在下方自由切换「生图 / 模型 PK / 视频」模式；发送首条消息后该对话将固定为对应模式，出图后可围绕当前图片继续多轮对话修改。
         </div>
       </div>
     `;
@@ -2107,8 +2724,11 @@ function renderChatFeed(scrollToBottom = true) {
 
       const actionsHtml = isIncomplete
         ? `
-            <button type="button" class="btn-icon-action" data-retry-msg="${escapeHtml(msg.id)}" data-tip="按原参数重新生成" aria-label="重新生成">
+            <button type="button" class="btn-icon-action" data-retry-msg="${escapeHtml(msg.id)}" data-tip="原地重新生成" aria-label="重新生成">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            </button>
+            <button type="button" class="btn-icon-action" data-discard-turn="${escapeHtml(msg.id)}" data-tip="删掉此轮并回填提示词" aria-label="删掉此轮">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>
             </button>
             ${
               msg.seed != null
@@ -2140,6 +2760,22 @@ function renderChatFeed(scrollToBottom = true) {
             }
           `;
 
+      const imgDiag = isIncomplete ? diagnoseFaultReason(msg.error_reason || msg.badge_text, msg.status || "error", "chat") : null;
+      const incompleteRecoveryHtml = isIncomplete && imgDiag
+        ? `
+          <div class="inline-recovery-box ${displaySrc ? "is-below-preview" : ""}">
+            <div class="irb-title">${escapeHtml(imgDiag.headline)}</div>
+            ${imgDiag.detail ? `<div class="irb-reason mono-val">${escapeHtml(imgDiag.detail)}</div>` : ""}
+            <div class="irb-hint">${escapeHtml(imgDiag.hint)}</div>
+            <div class="irb-actions">
+              <button type="button" class="rec-action-btn rec-btn-primary" data-retry-msg="${escapeHtml(msg.id)}">↻ 原地重试</button>
+              ${buildSmartRecoveryBtnHtml(imgDiag.smartAction)}
+              <button type="button" class="rec-action-btn" data-discard-turn="${escapeHtml(msg.id)}">⌫ 删掉此轮，回填重来</button>
+            </div>
+          </div>
+        `
+        : "";
+
       const revealCls = lastCompletedMsgId && msg.id === lastCompletedMsgId ? " reveal-sharp" : "";
       blocks.push(`
         <article class="msg-ai-card" data-msg-id="${escapeHtml(msg.id)}">
@@ -2153,12 +2789,17 @@ function renderChatFeed(scrollToBottom = true) {
           <div class="msg-image-wrap">
             ${
               displaySrc
-                ? `<img class="msg-image${revealCls}" src="${displaySrc}" alt="" decoding="async" data-zoom-msg="${escapeHtml(msg.id)}" />`
-                : `<div class="msg-image-placeholder">${
-                    isIncomplete
-                      ? `在首步出图前退出（${escapeHtml(msg.badge_text || "尚未生成潜空间预览")}），可点击右上角「重新生成」`
-                      : "图片文件不存在"
-                  }</div>`
+                ? `<img class="msg-image${revealCls}" src="${displaySrc}" alt="" decoding="async" data-zoom-msg="${escapeHtml(msg.id)}" data-fallback-msg="${escapeHtml(msg.id)}" />`
+                : isIncomplete
+                ? incompleteRecoveryHtml
+                : `<div class="inline-recovery-box">
+                     <div class="irb-title">本地原图文件已不存在</div>
+                     <div class="irb-hint">该图片文件可能已被移动或删除，可按原参数原地重新生成或移除此条记录。</div>
+                     <div class="irb-actions">
+                       <button type="button" class="rec-action-btn rec-btn-primary" data-retry-msg="${escapeHtml(msg.id)}">↻ 重新生成</button>
+                       <button type="button" class="rec-action-btn" data-discard-turn="${escapeHtml(msg.id)}">⌫ 移除此轮</button>
+                     </div>
+                   </div>`
             }
             ${
               activePreviewLabel
@@ -2166,11 +2807,13 @@ function renderChatFeed(scrollToBottom = true) {
                    <button type="button" class="preview-back-btn" data-reset-preview="${escapeHtml(msg.id)}">${
                      msg.image_path ? "返回成片" : "返回最后帧"
                    }</button>`
-                : isIncomplete && msg.badge_text && displaySrc
+                : isIncomplete && msg.badge_text && displaySrc && !msg.error_reason
                 ? `<div class="live-overlay-pill"><span>${escapeHtml(msg.badge_text)}</span></div>`
                 : ""
             }
           </div>
+
+          ${displaySrc && isIncomplete ? incompleteRecoveryHtml : ""}
 
           ${framesHtml}
 
@@ -2310,23 +2953,36 @@ function renderTracingPanel() {
   // Extract observability KPIs from spans & summary
   let ttftMs = activeTrace.ttft_ms ?? activeTrace.summary?.ttft_ms ?? null;
   let tokCount = activeTrace.summary?.token_count ?? null;
+  let queryTokCount = activeTrace.summary?.query_token_count ?? null;
+  let tokFamily = activeTrace.summary?.tokenizer_family ?? null;
   let maxTok = activeTrace.summary?.max_tokens ?? 512;
   let tokSpeed = activeTrace.summary?.token_speed_tps ?? null;
   let encodeCacheHit = activeTrace.summary?.encode_cache_hit ?? false;
+  let modelCacheHit = activeTrace.summary?.model_cache_hit ?? null;
+  let modelLoadMs = activeTrace.summary?.load_sec != null ? activeTrace.summary.load_sec * 1000 : null;
   let peakMem = activeTrace.summary?.peak_mem_gb ?? 0;
   let activeMem = activeTrace.summary?.active_mem_gb ?? 0;
-  let tokenPieces = [];
+  let tokenizeSpan = null;
   const stepDurs = [];
 
   for (const sp of activeTrace.spans.values()) {
     if (sp.mem_peak_gb > peakMem) peakMem = sp.mem_peak_gb;
     if (sp.mem_active_gb > 0) activeMem = sp.mem_active_gb;
+    if (sp.kind === "model") {
+      if (sp.attributes?.cache_hit != null) modelCacheHit = Boolean(sp.attributes.cache_hit);
+      if (sp.duration_ms != null) modelLoadMs = sp.duration_ms;
+      else if (sp.attributes?.load_sec != null) modelLoadMs = sp.attributes.load_sec * 1000;
+    }
     if (sp.kind === "tokenize" && sp.attributes) {
+      tokenizeSpan = sp;
       if (sp.attributes.token_count != null) tokCount = sp.attributes.token_count;
+      if (sp.attributes.query_token_count != null) queryTokCount = sp.attributes.query_token_count;
+      if (sp.attributes.tokenizer_family) tokFamily = sp.attributes.tokenizer_family;
       if (sp.attributes.max_tokens != null) maxTok = sp.attributes.max_tokens;
-      if (Array.isArray(sp.attributes.tokens)) tokenPieces = sp.attributes.tokens;
     }
     if (sp.kind === "encoder" && sp.attributes) {
+      if (sp.attributes.token_count != null && tokCount == null) tokCount = sp.attributes.token_count;
+      if (sp.attributes.max_tokens != null && !tokenizeSpan) maxTok = sp.attributes.max_tokens;
       if (sp.attributes.token_speed_tps != null) tokSpeed = sp.attributes.token_speed_tps;
       if (sp.attributes.encode_cache_hit != null) encodeCacheHit = sp.attributes.encode_cache_hit;
     }
@@ -2337,13 +2993,17 @@ function renderTracingPanel() {
     }
   }
 
-  // 兼容旧版 .trace.jsonl：若未显式记录 token_speed_tps，按真实 Qwen3 编码耗时自动反算
+  // 兼容旧版 .trace.jsonl：若未显式记录 token_speed_tps，按真实编码耗时自动反算
   if (tokSpeed == null && tokCount > 0) {
-    const encSpan = activeTrace.spans.get("text_encode");
+    const encSpan = activeTrace.spans.get("text_encode") || activeTrace.spans.get("prompt_encode");
     if (encSpan?.duration_ms > 1) {
       tokSpeed = Number((tokCount / (encSpan.duration_ms / 1000)).toFixed(1));
     }
   }
+
+  const tokData = extractQueryTokenizerData(tokenizeSpan);
+  if (queryTokCount == null && tokData) queryTokCount = tokData.queryTokenCount;
+  if (!tokFamily && tokData) tokFamily = tokData.family;
 
   const avgStepMs =
     stepDurs.length > 0 ? stepDurs.reduce((a, b) => a + b, 0) / stepDurs.length : null;
@@ -2351,11 +3011,20 @@ function renderTracingPanel() {
   $("kpiTotal").textContent = hasSpans ? fmtMs(totalMs) : "—";
   $("kpiTtft").textContent = ttftMs != null ? fmtMs(ttftMs) : "—";
   $("kpiTokens").textContent = tokCount != null ? `${tokCount} / ${maxTok}` : "—";
-  $("kpiTokensSub").textContent = tokCount != null ? "tok" : "Qwen3-4B";
+  $("kpiTokensSub").textContent =
+    queryTokCount != null
+      ? `Query ${queryTokCount} 词 · ${tokFamily || "Qwen3"}`
+      : tokCount != null
+      ? `${tokFamily || "Qwen3"} tok`
+      : "Qwen3-4B";
 
   if (tokSpeed != null) {
     $("kpiTps").textContent = encodeCacheHit ? "Cache" : `${tokSpeed}`;
-    $("kpiTpsSub").textContent = encodeCacheHit ? "提示词缓存命中" : "tok/s";
+    $("kpiTpsSub").textContent = encodeCacheHit
+      ? "提示词缓存命中"
+      : tokFamily
+      ? `tok/s · ${tokFamily}`
+      : "tok/s";
   } else {
     $("kpiTps").textContent = "—";
     $("kpiTpsSub").textContent = "tok/s";
@@ -2364,6 +3033,30 @@ function renderTracingPanel() {
   $("kpiAvgStep").textContent = avgStepMs != null ? fmtMs(avgStepMs) : "—";
   $("kpiPeakMem").textContent = peakMem > 0 ? `${peakMem.toFixed(2)} GB` : "—";
   $("kpiActiveMem").textContent = activeMem > 0 ? `活跃 ${activeMem.toFixed(2)} GB` : "活跃 —";
+
+  // Cache Telemetry Bar (本轮缓存命中状态 + 历史累计缓存命中率)
+  const cacheBar = $("cacheTelemetryBar");
+  if (cacheBar) {
+    if (hasSpans || cacheStats.model_total > 0) {
+      cacheBar.hidden = false;
+      cacheBar.title = formatCacheTooltipText();
+      const badgeEl = $("cacheStatusBadge");
+      const rateEl = $("cacheRateLabel");
+      if (modelCacheHit === true) {
+        badgeEl.className = "cache-status-badge is-hit";
+        badgeEl.textContent = `⚡ 热缓存命中${modelLoadMs != null ? ` · ${fmtMs(modelLoadMs)}` : ""}`;
+      } else if (modelCacheHit === false) {
+        badgeEl.className = "cache-status-badge is-cold";
+        badgeEl.textContent = `◎ 冷加载${modelLoadMs != null ? ` · ${fmtMs(modelLoadMs)}` : ""}`;
+      } else {
+        badgeEl.className = "cache-status-badge is-cold";
+        badgeEl.textContent = hasSpans ? "◎ 模型加载中..." : "◎ 待推理";
+      }
+      rateEl.innerHTML = formatModelCacheRateText();
+    } else {
+      cacheBar.hidden = true;
+    }
+  }
 
   // Bottleneck callout banner
   const bn = hasSpans ? computeLiveBottleneck(totalMs) : null;
@@ -2377,8 +3070,8 @@ function renderTracingPanel() {
     bnBar.hidden = true;
   }
 
-  // Segmented phase bar & Qwen3 token preview chips
-  renderSegmentsAndTokens(tokCount, maxTok, tokSpeed, tokenPieces);
+  // Segmented phase bar & Qwen3 / Qwen3-VL token ID breakdown
+  renderSegmentsAndTokens(tokCount, maxTok, tokSpeed, tokData);
 
   // Waterfall Span Tree
   $("wfRangeLabel").textContent = hasSpans ? `0ms — ${fmtMs(totalMs)}` : "0ms — 0ms";
@@ -2388,19 +3081,24 @@ function renderTracingPanel() {
   renderSpanInspector(activeTrace.selectedSpanId);
 }
 
-function renderSegmentsAndTokens(tokCount, maxTok, tokSpeed, tokenPieces) {
+function renderSegmentsAndTokens(tokCount, maxTok, tokSpeed, tokData) {
   const segBar = $("segmentBar");
   const tokRow = $("tokenSummaryRow");
+  const detailPanel = $("tokenDetailPanel");
   if (!activeTrace.spans.size) {
     segBar.innerHTML = "";
     tokRow.innerHTML = "";
+    if (detailPanel) {
+      detailPanel.hidden = true;
+      detailPanel.innerHTML = "";
+    }
     return;
   }
 
   const buckets = [
     { key: "model", color: "var(--span-model)", ms: 0, label: "Model" },
-    { key: "text", color: "var(--span-qwen)", ms: 0, label: "Qwen3" },
-    { key: "dit", color: "var(--span-dit)", ms: 0, label: "S3-DiT" },
+    { key: "text", color: "var(--span-qwen)", ms: 0, label: "Qwen" },
+    { key: "dit", color: "var(--span-dit)", ms: 0, label: "DiT" },
     { key: "euler", color: "var(--span-euler)", ms: 0, label: "Euler" },
     { key: "vae", color: "var(--span-vae)", ms: 0, label: "VAE" },
   ];
@@ -2429,17 +3127,123 @@ function renderSegmentsAndTokens(tokCount, maxTok, tokSpeed, tokenPieces) {
     )
     .join("");
 
-  if (tokCount != null) {
-    const readable = tokenPieces
-      .map((t) => (t.text || "").trim())
-      .filter((t) => t && !t.startsWith("<|") && t !== "user" && t !== "assistant")
-      .slice(0, 6);
-    const speedPart = tokSpeed != null ? ` · ${tokSpeed} tok/s` : "";
-    tokRow.innerHTML =
-      `<span>Qwen3 (${tokCount}/${maxTok} tok${speedPart}):</span>` +
-      readable.map((t) => `<span class="tok-chip">${escapeHtml(t)}</span>`).join("");
+  if (tokData && tokData.items.length > 0) {
+    const items = tokData.items;
+    const previewItems = items.slice(0, 6);
+    const remainCount = Math.max(0, tokData.queryTokenCount - previewItems.length);
+    const expandLabel = tokenDetailExpanded
+      ? "收起分词 ▴"
+      : `展开分词 (${tokData.queryTokenCount}) ▾`;
+
+    const buildTokenChipHtml = (tk) => {
+      const disp = formatVisibleTokenPiece(tk.text);
+      const copyStr = `${tk.text || disp} (#${tk.id})`;
+      const partHtml = tk.part ? `<span class="tok-part">${escapeHtml(tk.part)}</span>` : "";
+      const rangeAttr =
+        tk.start != null && tk.end != null ? `char [${tk.start}..${tk.end}] → #${tk.id}` : `#${tk.id}`;
+      return `<button type="button" class="tok-chip-id" data-tok-idx="${tk.idx}" data-tok-readout="${escapeHtml(
+        rangeAttr
+      )}" data-copy-tok="${escapeHtml(copyStr)}" title="点击复制: ${escapeHtml(copyStr)}"><span class="tok-t">${escapeHtml(
+        disp
+      )}</span>${partHtml}<span class="tok-id">#${tk.id}</span></button>`;
+    };
+
+    tokRow.innerHTML = `
+      <div class="tok-summary-head">
+        <span class="tok-summary-title">${escapeHtml(tokData.family)} 分词 (${tokData.queryTokenCount} 词片${
+      tokCount != null ? ` · 总 ${tokCount}/${maxTok}` : ""
+    })</span>
+        <button type="button" class="tok-expand-btn" data-toggle-tok-detail="1">${escapeHtml(
+          expandLabel
+        )}</button>
+      </div>
+      ${
+        !tokenDetailExpanded
+          ? `<div class="tok-chips-wrap">
+               ${previewItems.map(buildTokenChipHtml).join("")}
+               ${
+                 remainCount > 0
+                   ? `<button type="button" class="tok-more-btn" data-toggle-tok-detail="1" title="展开查看全部 Query 断词与 ID">+${remainCount}…</button>`
+                   : ""
+               }
+             </div>`
+          : ""
+      }
+    `;
+
+    if (detailPanel) {
+      if (tokenDetailExpanded) {
+        detailPanel.hidden = false;
+        // 构建 ① Query 原文实际断词边界（合并共享同一 UTF-8 字符区间 [start, end] 的多字节 BPE 子分片）
+        const groups = [];
+        for (const tk of items) {
+          const last = groups[groups.length - 1];
+          if (
+            last &&
+            tk.start != null &&
+            tk.end != null &&
+            last.start === tk.start &&
+            last.end === tk.end &&
+            tk.end > tk.start
+          ) {
+            last.indices.push(tk.idx);
+            last.ids.push(tk.id);
+          } else {
+            groups.push({
+              text: tk.text,
+              start: tk.start,
+              end: tk.end,
+              indices: [tk.idx],
+              ids: [tk.id],
+            });
+          }
+        }
+
+        const segHtml = groups
+          .map((g, gi) => {
+            const disp = formatVisibleTokenPiece(g.text);
+            const idDesc = g.ids.map((id) => `#${id}`).join(" + ");
+            const rangeStr =
+              g.start != null && g.end != null
+                ? `char [${g.start}..${g.end}] → ${idDesc}`
+                : idDesc;
+            return `<span class="q-seg ${gi % 2 === 1 ? "alt" : ""}" data-qseg-indices="${g.indices.join(
+              ","
+            )}" data-tok-readout="${escapeHtml(rangeStr)}" title="${escapeHtml(
+              `${g.text} (${rangeStr})`
+            )}">${escapeHtml(disp)}</span>`;
+          })
+          .join("");
+
+        detailPanel.innerHTML = `
+          <div class="td-sec-head">
+            <span>① Query 原文实际断词边界</span>
+            <span id="tokHoverReadout" class="td-hover-readout">${
+              tokData.truncated ? `前 ${items.length}/${tokData.queryTokenCount} 词` : `共 ${items.length} 词片`
+            }</span>
+          </div>
+          <div class="query-seg-box">${segHtml}</div>
+          <div class="td-sec-head">
+            <span>② 逐 Token 词表 ID 编号明细（点击复制）</span>
+            <span>${
+              tokData.templateTokens != null && tokData.templateTokens > 0
+                ? `+${tokData.templateTokens} ChatML 模板 tok`
+                : escapeHtml(tokData.tokenizerClass)
+            }</span>
+          </div>
+          <div class="tok-chips-wrap">${items.map(buildTokenChipHtml).join("")}</div>
+        `;
+      } else {
+        detailPanel.hidden = true;
+        detailPanel.innerHTML = "";
+      }
+    }
   } else {
-    tokRow.innerHTML = "";
+    tokRow.innerHTML = tokCount != null ? `<span>Qwen3 (${tokCount}/${maxTok} tok)</span>` : "";
+    if (detailPanel) {
+      detailPanel.hidden = true;
+      detailPanel.innerHTML = "";
+    }
   }
 }
 
@@ -2488,6 +3292,12 @@ function renderWaterfallRows(totalMs, slowestSpanId) {
       const color = KIND_COLOR[sp.kind] || "#64748B";
       const padLeft = depth * 12;
       const toggleIcon = hasKids ? (isCollapsed ? "▶" : "▼") : depth > 0 ? "└" : "";
+      const cacheInlineTag =
+        sp.kind === "model" && sp.attributes?.cache_hit != null
+          ? sp.attributes.cache_hit
+            ? `<span class="cache-inline-tag is-hit">命中</span>`
+            : `<span class="cache-inline-tag is-cold">冷加载</span>`
+          : "";
 
       rows.push(`
         <div class="wf-row ${isSelected ? "selected" : ""} ${isSlowest ? "is-slowest" : ""} ${
@@ -2496,6 +3306,7 @@ function renderWaterfallRows(totalMs, slowestSpanId) {
           <div class="wf-label-cell" style="padding-left:${padLeft}px">
             <span class="wf-toggle" data-toggle-id="${hasKids ? escapeHtml(sp.span_id) : ""}">${toggleIcon}</span>
             <span class="wf-name" title="${escapeHtml(sp.label || sp.name)}">${escapeHtml(sp.label || sp.name)}</span>
+            ${cacheInlineTag}
             ${isSlowest ? `<span class="slowest-tag">最慢</span>` : ""}
           </div>
           <div class="wf-track">
@@ -2531,6 +3342,38 @@ function renderSpanInspector(spanId) {
     : "";
 
   const pairs = [];
+  if (sp.kind === "model" && attrs.cache_hit != null) {
+    pairs.push([
+      "缓存状态",
+      attrs.cache_hit ? "⚡ 热缓存命中 (免 I/O)" : "◎ 冷加载 (SSD → 内存)",
+      false,
+    ]);
+    if (cacheStats.model_total > 0) {
+      const pct = ((cacheStats.model_hits / cacheStats.model_total) * 100).toFixed(1);
+      pairs.push([
+        "历史累计命中率",
+        `${pct}% (${cacheStats.model_hits} / ${cacheStats.model_total})`,
+        false,
+      ]);
+    }
+  }
+  if (sp.kind === "tokenize") {
+    const td = extractQueryTokenizerData(sp);
+    if (td) {
+      pairs.push(["分词器类型", `${td.family} · ${td.tokenizerClass}`, false]);
+      pairs.push([
+        "Query / 总 Token",
+        `${td.queryTokenCount} 词片 / ${td.totalTokens ?? td.queryTokenCount} (${td.maxTokens})`,
+        false,
+      ]);
+      if (attrs.prompt_chars != null) {
+        pairs.push(["原文字符数", `${attrs.prompt_chars} chars`, false]);
+      }
+      if (td.templateTokens != null) {
+        pairs.push(["模板开销", `+${td.templateTokens} ChatML tok`, false]);
+      }
+    }
+  }
   if (attrs.context_mode) {
     const modeText =
       attrs.context_mode === "carryover"
@@ -2923,6 +3766,7 @@ async function handleSendOrStop() {
   // Move active session to top
   sessions = [sess, ...sessions.filter((s) => s.id !== sess.id)];
   await persistSessions();
+  studioApi?.syncModeLockUI?.();
 
   $("promptInput").value = "";
   saveUiSnapshot();
@@ -3184,6 +4028,7 @@ async function createVideoConversationRound({
   sess.updated_at_ms = now;
   sessions = [sess, ...sessions.filter((s) => s.id !== sess.id)];
   await persistSessions();
+  studioApi?.syncModeLockUI?.();
 
   $("promptInput").value = "";
   saveUiSnapshot();
@@ -3470,6 +4315,7 @@ async function createArenaConversationRound({ reqId, models, prompt, width, heig
   sess.updated_at_ms = now;
   sessions = [sess, ...sessions.filter((s) => s.id !== sess.id)];
   await persistSessions();
+  studioApi?.syncModeLockUI?.();
 
   $("promptInput").value = "";
   saveUiSnapshot();
@@ -3575,13 +4421,13 @@ async function handleArenaModelDone(result) {
   }
 }
 
-async function handleArenaModelFailed(modelId) {
+async function handleArenaModelFailed(modelId, errorMsg) {
   const ctx = getPendingArenaMsg();
   if (!ctx || !modelId) return;
   const item = (ctx.msg.arena_results || []).find((r) => r.model_id === modelId);
   if (!item) return;
   item.status = "failed";
-  item.badge_text = "已中断或失败";
+  item.badge_text = errorMsg ? `推理失败: ${errorMsg}` : "已中断或失败";
   await persistSessions();
   patchArenaMessageCell(ctx.sess.id, ctx.msg.id, modelId, false);
   renderSessionList();
@@ -3952,13 +4798,85 @@ function bindUIEvents() {
   });
   $("exitArchiveBtn").addEventListener("click", () => setSidebarView("active"));
   $("openFolderBtn").addEventListener("click", () => invoke("open_outputs_folder"));
-  $("restartBtn").addEventListener("click", async () => {
-    cleanupPending();
-    cleanupPendingArena();
-    setSendingState(false);
-    updateEngineStatus("status-dot", "正在重启 MLX 引擎...");
-    await invoke("restart_engine");
+  $("restartBtn").addEventListener("click", restartEngineCleanly);
+  $("efbRestartBtn")?.addEventListener("click", restartEngineCleanly);
+  $("efbEnvRepairBtn")?.addEventListener("click", () => {
+    hideEngineFaultBanner();
+    onboardingApi?.openOnboarding(1, { compactWindow: false });
   });
+  $("efbDismissBtn")?.addEventListener("click", hideEngineFaultBanner);
+
+  // 捕获阶段监听 <img> 加载失败：自动清理失效参考底图，或为磁盘上被误删的成图/缩略图原地渲染优雅降级占位
+  $("sessionList")?.addEventListener(
+    "error",
+    (e) => {
+      const img = e.target;
+      if (!(img instanceof HTMLImageElement)) return;
+      const row = img.closest(".session-item");
+      const fallback = document.createElement("div");
+      fallback.className = "session-thumb";
+      fallback.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>`;
+      if (img.classList.contains("session-thumb")) {
+        img.replaceWith(fallback);
+        if (row) row._thumbEl = fallback;
+      } else {
+        const wrap = img.closest(".session-thumb");
+        if (wrap) {
+          wrap.replaceWith(fallback);
+          if (row) row._thumbEl = fallback;
+        }
+      }
+    },
+    true
+  );
+
+  $("composerTop")?.addEventListener(
+    "error",
+    (e) => {
+      const el = e.target;
+      if (el?.id === "refChipThumb" && cfg.ref_image) {
+        setRefImage(null);
+        showToast("引用的参考图片已被移动或删除，已自动清除失效引用");
+      } else if (el?.id === "videoRefThumb") {
+        studioApi?.setVideoRefImage(null);
+        showToast("引用的首帧图片已被移动或删除，已自动清除失效引用");
+      }
+    },
+    true
+  );
+
+  $("chatFeed")?.addEventListener(
+    "error",
+    (e) => {
+      const img = e.target;
+      if (!(img instanceof HTMLImageElement)) return;
+      if (img.classList.contains("msg-image")) {
+        const mid = img.dataset.fallbackMsg || img.closest("[data-msg-id]")?.dataset.msgId || "";
+        const box = document.createElement("div");
+        box.className = "inline-recovery-box";
+        box.innerHTML = `
+          <div class="irb-title">本地原图文件已被移动或删除</div>
+          <div class="irb-hint">磁盘上的输出图片无法读取，可按原参数重新生成或移除此条记录。</div>
+          <div class="irb-actions">
+            <button type="button" class="rec-action-btn rec-btn-primary" data-retry-msg="${escapeHtml(mid)}">↻ 按原参数重新生成</button>
+            <button type="button" class="rec-action-btn" data-discard-turn="${escapeHtml(mid)}">⌫ 移除此轮</button>
+          </div>
+        `;
+        img.replaceWith(box);
+      } else if (img.classList.contains("arena-cell-img")) {
+        const cellKey = img.dataset.arenaCellZoom || "";
+        const box = document.createElement("div");
+        box.className = "arena-cell-empty";
+        box.innerHTML = `<span>本地原图文件已被移动或删除</span>${
+          cellKey
+            ? `<button type="button" class="rec-action-btn rec-btn-xs" data-retry-arena-cell="${escapeHtml(cellKey)}">↻ 单独补跑</button>`
+            : ""
+        }`;
+        img.replaceWith(box);
+      }
+    },
+    true
+  );
 
   // Left sidebar session selection, archive, restore & delete
   $("sessionList").addEventListener("click", async (e) => {
@@ -4005,6 +4923,8 @@ function bindUIEvents() {
           inspectedImagePath = null;
           resetActiveTrace();
           renderChatFeed();
+          studioApi?.switchMode("chat", { fromSessionSync: true });
+          studioApi?.syncModeLockUI?.();
         }
       }
       showToast("已移除该对话记录");
@@ -4166,14 +5086,22 @@ function bindUIEvents() {
       return;
     }
 
+    const welcomePickBtn = e.target.closest("[data-welcome-pick-model]");
+    if (welcomePickBtn) {
+      e.stopPropagation();
+      togglePopover("quantBtn", "quantPopover");
+      return;
+    }
+
     const arenaEditBtn = e.target.closest("[data-arena-cell-edit]");
     if (arenaEditBtn) {
       const hit = parseArenaCellKey(arenaEditBtn.dataset.arenaCellEdit);
       if (hit?.item.image_path) {
+        prepareCrossModeSession("chat");
         setRefImage(hit.item.image_path, cfg.ref_strength);
         studioApi?.switchMode("chat");
         $("promptInput").focus();
-        showToast(`已引用 ${getModelVisual(hit.item.model_id).shortTitle} 成图作为底图，输入修改指令继续精修`);
+        showToast(`已新建生图对话并引用 ${getModelVisual(hit.item.model_id).shortTitle} 成图作为底图`);
       }
       return;
     }
@@ -4194,6 +5122,64 @@ function bindUIEvents() {
       return;
     }
 
+    const discardTurnBtn = e.target.closest("[data-discard-turn]");
+    if (discardTurnBtn) {
+      await discardTurnAndRestorePrompt(sess, discardTurnBtn.dataset.discardTurn);
+      return;
+    }
+
+    if (e.target.closest("[data-recover-restart-engine]")) {
+      await restartEngineCleanly();
+      return;
+    }
+
+    if (e.target.closest("[data-recover-open-models]")) {
+      studioApi?.openModelDrawer();
+      return;
+    }
+
+    if (e.target.closest("[data-recover-clear-ref]")) {
+      setRefImage(null);
+      studioApi?.setVideoRefImage(null);
+      showToast("已清除失效参考图片，可直接点击重试");
+      return;
+    }
+
+    if (e.target.closest("[data-recover-repair-env]")) {
+      onboardingApi?.openOnboarding(1, { compactWindow: false });
+      return;
+    }
+
+    const retryArenaCellBtn = e.target.closest("[data-retry-arena-cell]");
+    if (retryArenaCellBtn) {
+      const hit = parseArenaCellKey(retryArenaCellBtn.dataset.retryArenaCell);
+      if (hit) {
+        await retryArenaSubsetInPlace(sess, hit.msg, [hit.item.model_id]);
+      }
+      return;
+    }
+
+    const retryArenaFailedBtn = e.target.closest("[data-retry-arena-failed]");
+    if (retryArenaFailedBtn) {
+      const msg = sess.messages.find((m) => m.id === retryArenaFailedBtn.dataset.retryArenaFailed);
+      if (msg && Array.isArray(msg.arena_results)) {
+        const failedIds = msg.arena_results.filter((r) => r.status !== "done").map((r) => r.model_id);
+        if (failedIds.length) {
+          await retryArenaSubsetInPlace(sess, msg, failedIds);
+        }
+      }
+      return;
+    }
+
+    const retryArenaInplaceBtn = e.target.closest("[data-retry-arena-inplace]");
+    if (retryArenaInplaceBtn) {
+      const msg = sess.messages.find((m) => m.id === retryArenaInplaceBtn.dataset.retryArenaInplace);
+      if (msg) {
+        await retryArenaSubsetInPlace(sess, msg, null);
+      }
+      return;
+    }
+
     const retryArenaBtn = e.target.closest("[data-retry-arena-msg]");
     if (retryArenaBtn) {
       if (isGenerating || pendingArena || pendingVideo) {
@@ -4201,10 +5187,15 @@ function bindUIEvents() {
         return;
       }
       const msg = sess.messages.find((m) => m.id === retryArenaBtn.dataset.retryArenaMsg);
-      if (msg?.prompt) {
-        $("promptInput").value = msg.prompt;
-        studioApi?.switchMode("arena", { showConversation: true });
-        studioApi?.handleArenaRunOrStop();
+      if (msg) {
+        const hasIncomplete = (msg.arena_results || []).some((r) => r.status !== "done");
+        if (hasIncomplete) {
+          await retryArenaSubsetInPlace(sess, msg, null);
+        } else if (msg.prompt) {
+          $("promptInput").value = msg.prompt;
+          studioApi?.switchMode("arena", { showConversation: true });
+          studioApi?.handleArenaRunOrStop();
+        }
       }
       return;
     }
@@ -4239,15 +5230,25 @@ function bindUIEvents() {
         showToast("当前已有推理任务正在运行，请先等待或停止", true);
         return;
       }
-      const msg = sess.messages.find((m) => m.id === retryVidBtn.dataset.retryVideoMsg);
+      const idx = sess.messages.findIndex((m) => m.id === retryVidBtn.dataset.retryVideoMsg);
+      const msg = idx >= 0 ? sess.messages[idx] : null;
       if (msg?.prompt) {
+        const isInc = msg.status !== "done" || !msg.video_path;
+        if (isInc) {
+          if (idx > 0 && sess.messages[idx - 1]?.role === "user") {
+            sess.messages.splice(idx - 1, 2);
+          } else {
+            sess.messages.splice(idx, 1);
+          }
+          await persistSessions();
+        }
         $("promptInput").value = msg.prompt;
         if (msg.width && msg.height) studioApi?.setVideoResolution(msg.width, msg.height);
         if (msg.frames && $("videoFramesSelect")) $("videoFramesSelect").value = String(msg.frames);
         if (msg.fps && $("videoFpsSelect")) $("videoFpsSelect").value = String(msg.fps);
         studioApi?.syncVideoTuneSummary?.();
         studioApi?.setVideoRefImage(msg.ref_image || null, msg.ref_strength ?? null);
-        studioApi?.switchMode("video", { showConversation: true });
+        studioApi?.switchMode("video", { showConversation: sess.messages.length > 0, fromSessionSync: true });
         studioApi?.handleVideoRunOrStop();
       }
       return;
@@ -4275,12 +5276,22 @@ function bindUIEvents() {
 
     const retryBtn = e.target.closest("[data-retry-msg]");
     if (retryBtn) {
-      if (isGenerating) {
+      if (isGenerating || pendingArena || pendingVideo) {
         showToast("当前已有生图任务在运行，请先等待或停止", true);
         return;
       }
-      const msg = sess.messages.find((m) => m.id === retryBtn.dataset.retryMsg);
+      const idx = sess.messages.findIndex((m) => m.id === retryBtn.dataset.retryMsg);
+      const msg = idx >= 0 ? sess.messages[idx] : null;
       if (msg?.effective_prompt || msg?.prompt) {
+        const isInc = !msg.image_path || msg.status !== "done";
+        if (isInc) {
+          if (idx > 0 && sess.messages[idx - 1]?.role === "user") {
+            sess.messages.splice(idx - 1, 2);
+          } else {
+            sess.messages.splice(idx, 1);
+          }
+          await persistSessions();
+        }
         $("promptInput").value = msg.effective_prompt || msg.prompt;
         if (msg.model_id) cfg.model_id = msg.model_id;
         if (msg.width && msg.height) {
@@ -4421,7 +5432,11 @@ function bindUIEvents() {
     popoverEl: $("slashPopover"),
     triggerBtn: $("slashTriggerBtn"),
     getCurrentMode: () => studioApi?.getCurrentMode() || "chat",
+    isModeLocked: () => Boolean(getSessionLockedMode(getActiveSession())),
     onAfterPromptFill: (cmd) => {
+      if (cmd.mode && !getSessionLockedMode(getActiveSession()) && studioApi?.getCurrentMode() !== cmd.mode) {
+        studioApi?.switchMode(cmd.mode);
+      }
       saveUiSnapshot();
       showToast(`已填入模板「${cmd.title}」`);
     },
@@ -4719,6 +5734,64 @@ function bindUIEvents() {
     syncSelectedSpanRow();
   });
 
+  // 千问分词展开/收起、悬停双向联动高亮与一键复制 Token + #ID
+  const handleTokenUiClick = async (e) => {
+    const togBtn = e.target.closest("[data-toggle-tok-detail]");
+    if (togBtn) {
+      e.stopPropagation();
+      tokenDetailExpanded = !tokenDetailExpanded;
+      renderTracingPanel();
+      return;
+    }
+    const copyChip = e.target.closest("[data-copy-tok]");
+    if (copyChip && copyChip.dataset.copyTok) {
+      e.stopPropagation();
+      try {
+        await navigator.clipboard.writeText(copyChip.dataset.copyTok);
+        showToast(`已复制分词: ${copyChip.dataset.copyTok}`);
+      } catch (_) {}
+    }
+  };
+  $("tokenSummaryRow")?.addEventListener("click", handleTokenUiClick);
+  $("tokenDetailPanel")?.addEventListener("click", handleTokenUiClick);
+
+  const highlightTokenIndices = (indices, readoutText) => {
+    const panel = $("tokenDetailPanel");
+    if (!panel || panel.hidden) return;
+    const idxSet = new Set(indices.map(String));
+    panel.querySelectorAll(".tok-chip-id[data-tok-idx]").forEach((el) => {
+      el.classList.toggle("is-focus", idxSet.has(el.dataset.tokIdx));
+    });
+    panel.querySelectorAll(".q-seg[data-qseg-indices]").forEach((el) => {
+      const segList = (el.dataset.qsegIndices || "").split(",");
+      el.classList.toggle(
+        "is-focus",
+        idxSet.size > 0 && segList.some((x) => idxSet.has(x))
+      );
+    });
+    const readout = $("tokHoverReadout");
+    if (readout && readoutText) {
+      readout.textContent = readoutText;
+    }
+  };
+
+  $("tokenDetailPanel")?.addEventListener("mouseover", (e) => {
+    const seg = e.target.closest(".q-seg[data-qseg-indices]");
+    if (seg) {
+      const list = (seg.dataset.qsegIndices || "").split(",").filter(Boolean);
+      highlightTokenIndices(list, seg.dataset.tokReadout || "");
+      return;
+    }
+    const chip = e.target.closest(".tok-chip-id[data-tok-idx]");
+    if (chip) {
+      highlightTokenIndices([chip.dataset.tokIdx], chip.dataset.tokReadout || "");
+    }
+  });
+
+  $("tokenDetailPanel")?.addEventListener("mouseleave", () => {
+    highlightTokenIndices([], "");
+  });
+
   $("revealTraceBtn").addEventListener("click", async () => {
     const p = activeTrace.image_path || inspectedImagePath;
     if (!p) {
@@ -4864,8 +5937,13 @@ function bindUIEvents() {
     const item = currentLightboxItem();
     if (item?.path) {
       closeLightbox();
+      const curSess = getActiveSession();
+      const lockedMode = getSessionLockedMode(curSess);
+      if (lockedMode && lockedMode !== "chat") {
+        prepareCrossModeSession("chat");
+      }
       setRefImage(item.path, cfg.ref_strength);
-      studioApi?.switchMode("chat");
+      studioApi?.switchMode("chat", { fromSessionSync: true });
       $("promptInput")?.focus();
       showToast("已引用该图片作为底图，输入修改指令即可继续精修");
     }
@@ -4960,9 +6038,51 @@ async function bootstrap() {
     if (!ev || !ev.type) return;
 
     if (ev.type === "ready" || ev.type === "pong") {
-      if (!isGenerating) {
-        updateEngineStatus("status-dot ready", "MLX 常驻内存就绪");
+      hideEngineFaultBanner();
+      if (ev.type === "ready") {
+        engineIdleUnloaded = false;
+      } else if (ev.resident_model_id) {
+        engineIdleUnloaded = false;
       }
+      if (!isGenerating && !pendingArena && !pendingVideo) {
+        updateEngineStatus(
+          "status-dot ready",
+          engineIdleUnloaded ? "MLX 空闲待命 · 已释放显存" : "MLX 常驻内存就绪"
+        );
+      }
+      return;
+    }
+
+    if (ev.type === "auto_unloaded" || ev.type === "unloaded") {
+      engineIdleUnloaded = true;
+      if (!isGenerating && !pendingArena && !pendingVideo) {
+        updateEngineStatus("status-dot ready", "MLX 空闲待命 · 已释放显存");
+      }
+      return;
+    }
+
+    if (ev.type === "arena_model_done") {
+      engineIdleUnloaded = false;
+      if (ev.cache_stats) {
+        syncCacheStats(ev.cache_stats);
+        renderTracingPanel();
+      }
+      return;
+    }
+
+    if (ev.type === "engine_crashed") {
+      updateEngineStatus("status-dot error", "MLX 引擎已断开");
+      const isEnvMissing = ev.reason === "env_missing";
+      showEngineFaultBanner({
+        title: isEnvMissing ? "未检测到本地 Python / MLX 运行环境" : ev.message || "MLX 推理引擎意外断开",
+        desc: isEnvMissing
+          ? "首次运行或虚拟环境缺失时，点击「修复运行环境」即可自动配置 Python 与 MLX 依赖。"
+          : "已自动解除挂起锁并保留当前会话进度。点击「一键重启引擎」即可立即恢复常驻推理进程。",
+        showEnvRepair: true,
+      });
+      const tail = ev.stderr_tail ? ` (${ev.stderr_tail})` : "";
+      const crashMsg = `${ev.message || "MLX 推理引擎意外退出"}${tail}`;
+      await abortHungTasksOnEngineFault(crashMsg);
       return;
     }
 
@@ -5125,6 +6245,10 @@ async function bootstrap() {
     }
 
     if (ev.type === "done") {
+      engineIdleUnloaded = false;
+      if (ev.cache_stats) {
+        syncCacheStats(ev.cache_stats);
+      }
       if (!pendingGen && studioApi?.isArenaRunning()) return;
       const p = pendingGen;
       const finishedLiveTrace = liveTrace;
@@ -5187,8 +6311,12 @@ async function bootstrap() {
       const traceSummary = {
         elapsed_sec: ev.elapsed_sec,
         total_ms: ev.total_ms,
+        load_sec: ev.load_sec,
+        model_cache_hit: ev.model_cache_hit,
         ttft_ms: ev.ttft_ms,
+        tokenizer_family: ev.tokenizer_family,
         token_count: ev.token_count,
+        query_token_count: ev.query_token_count,
         max_tokens: ev.max_tokens,
         token_speed_tps: ev.token_speed_tps,
         encode_cache_hit: ev.encode_cache_hit,
@@ -5257,6 +6385,12 @@ async function bootstrap() {
 
       if (msg) {
         msg.status = ev.type === "cancelled" ? "cancelled" : "error";
+        if (ev.type === "error" && ev.message) {
+          msg.error_reason = ev.message;
+          if (!msg.badge_text || msg.badge_text === "准备中") {
+            msg.badge_text = ev.message;
+          }
+        }
         if (pTracePath) {
           msg.partial_trace_path = pTracePath;
           msg.has_trace = true;
@@ -5313,7 +6447,21 @@ async function bootstrap() {
     onOpenLightbox: (src, meta, absPath) => {
       openLightbox(src, meta, absPath);
     },
-    onSwitchMode: () => {
+    onSwitchMode: (mode, opts) => {
+      const curSess = getActiveSession();
+      if (!opts?.fromSessionSync && curSess && curSess.messages.length === 0) {
+        curSess.session_kind = getSessionKindForMode(mode);
+        if (DRAFT_SESSION_TITLES.has(curSess.title)) {
+          curSess.title = getDraftTitleForMode(mode);
+        }
+        if (mode !== "chat" && cfg.ref_image) {
+          setRefImage(null);
+        }
+        renderSessionList();
+        if (mode === "chat") {
+          renderChatFeed(false);
+        }
+      }
       syncComposerTopVisibility();
       slashApi?.refresh();
       updateScrollBottomBtn();
@@ -5342,6 +6490,15 @@ async function bootstrap() {
     onTogglePopover: togglePopover,
     onClosePopovers: closeAllPopovers,
     getSharedDimensions: () => ({ width: cfg.width, height: cfg.height }),
+    getSessionLockState: () => {
+      const s = getActiveSession();
+      const lockedMode = getSessionLockedMode(s);
+      return {
+        locked: Boolean(lockedMode),
+        lockedMode,
+      };
+    },
+    onPrepareCrossModeSession: prepareCrossModeSession,
     hasActiveArenaConversation: () => {
       const s = getActiveSession();
       return Boolean(s && isArenaSession(s) && s.messages.length > 0);
@@ -5382,8 +6539,10 @@ async function bootstrap() {
     onSelectInstalledModel: (mid) => {
       const meta = modelCatalog.find((m) => m.id === mid);
       if (meta?.category === "video") {
+        prepareCrossModeSession("video");
         studioApi?.switchMode("video");
       } else {
+        prepareCrossModeSession("chat");
         selectImageModel(mid);
         studioApi?.switchMode("chat");
       }
@@ -5423,12 +6582,18 @@ async function bootstrap() {
   });
   onLocaleChange(() => {
     // Recalculate S1 sliding pill width when localized tab labels change width
-    requestAnimationFrame(() => studioApi?.syncS1Thumb(false));
+    requestAnimationFrame(() => {
+      studioApi?.syncModeLockUI?.();
+      studioApi?.syncS1Thumb(false);
+    });
     slashApi?.refresh();
   });
 
   try {
     const info = await invoke("get_app_info");
+    if (info.cache_stats) {
+      syncCacheStats(info.cache_stats);
+    }
     if (info.chip_name && $("brandSubText")) {
       $("brandSubText").textContent = `${info.chip_name} · MLX`;
     }
@@ -5488,6 +6653,14 @@ async function bootstrap() {
       onboardingApi.openOnboarding(1, { compactWindow: true });
     } else {
       studioApi.syncS1Thumb(false);
+      if (info.mlx_env_ready === false) {
+        updateEngineStatus("status-dot error", "MLX 环境未就绪");
+        showEngineFaultBanner({
+          title: "未检测到本地 Python / MLX 运行环境",
+          desc: "检测到已安装本地模型权重，但 .venv 运行环境缺失或损坏，点击「修复运行环境」即可一键恢复。",
+          showEnvRepair: true,
+        });
+      }
     }
   } catch (err) {
     showToast("初始化应用失败: " + err, true);

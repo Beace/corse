@@ -83,6 +83,8 @@ export function initStudioModules(ctx) {
     onTogglePopover,
     onClosePopovers,
     getSharedDimensions,
+    getSessionLockState,
+    onPrepareCrossModeSession,
     hasActiveArenaConversation,
     hasActiveVideoConversation,
     onCreateArenaRound,
@@ -275,12 +277,52 @@ export function initStudioModules(ctx) {
     if (onSyncSendBtn) onSyncSendBtn();
   }
 
+  const MODE_DISPLAY_NAMES = {
+    chat: "生图",
+    arena: "模型 PK",
+    video: "视频",
+  };
+
+  function syncModeLockUI() {
+    const track = $("s1FloatingTrack");
+    if (!track) return;
+    const state = getSessionLockState ? getSessionLockState() : { locked: false, lockedMode: null };
+    const locked = Boolean(state?.locked && state?.lockedMode);
+    const lockedMode = state?.lockedMode || null;
+    track.classList.toggle("is-mode-locked", locked);
+
+    const modeName = MODE_DISPLAY_NAMES[lockedMode] || "当前模式";
+    track.querySelectorAll(".s1-tab[data-mode]").forEach((btn) => {
+      const isOther = Boolean(locked && btn.dataset.mode !== lockedMode);
+      btn.classList.toggle("is-locked-disabled", isOther);
+      btn.setAttribute("aria-disabled", isOther ? "true" : "false");
+      if (isOther) {
+        btn.dataset.tip = `当前对话已固定为「${modeName}」，点击左上角「+ 新对话」可切换模式`;
+      } else {
+        delete btn.dataset.tip;
+      }
+    });
+
+    syncS1Thumb(false);
+  }
+
   function switchMode(mode, opts = {}) {
     if (mode === "models") {
       openModelDrawer();
       return;
     }
     if (!["chat", "arena", "video"].includes(mode)) return;
+
+    // 已有消息的对话严格锁定单一模式，禁止跨模式混切（除非由会话选择同步触发）
+    if (!opts.fromSessionSync && getSessionLockState) {
+      const lockState = getSessionLockState();
+      if (lockState?.locked && lockState.lockedMode && lockState.lockedMode !== mode) {
+        const modeName = MODE_DISPLAY_NAMES[lockState.lockedMode] || "当前模式";
+        showToast(`当前对话已固定为「${modeName}」，请点击左上角「+ 新对话」切换其他模式`);
+        syncModeLockUI();
+        return;
+      }
+    }
 
     const changed = currentMode !== mode;
     currentMode = mode;
@@ -331,6 +373,7 @@ export function initStudioModules(ctx) {
       btn.setAttribute("aria-pressed", isAct ? "true" : "false");
     });
 
+    syncModeLockUI();
     syncS1Thumb(changed);
     syncComposerForMode(mode);
 
@@ -346,7 +389,7 @@ export function initStudioModules(ctx) {
       syncVideoReadinessBanner();
     }
 
-    if (onSwitchMode) onSwitchMode(mode);
+    if (onSwitchMode) onSwitchMode(mode, opts);
   }
 
   // ==================== S4 SLIDING MODEL HUB DRAWER ====================
@@ -659,6 +702,60 @@ export function initStudioModules(ctx) {
       if (onArenaComplete) await onArenaComplete(null, 0);
       showToast(String(err), true);
     }
+  }
+
+  async function runArenaSubset({ reqId, models, prompt, width, height, seed }) {
+    if (arenaRunning || (isChatGenerating && isChatGenerating()) || videoRunning) {
+      showToast("当前已有推理任务正在运行，请先等待或停止", true);
+      return false;
+    }
+    const validModels = (models || []).filter((id) => {
+      const m = findModel(id);
+      return m && m.installed;
+    });
+    if (!validModels.length) {
+      showToast("待补跑的模型尚未下载，请先在模型库部署", true);
+      openModelDrawer();
+      return false;
+    }
+    const useDefaultSteps = $("arenaDefaultStepsCheck")?.checked ?? true;
+    arenaReqId = reqId || `arena_${Date.now()}_${reqSeq++}`;
+    arenaStartMs = Date.now();
+    setArenaBusy(true);
+    try {
+      await invoke("arena_generate", {
+        params: {
+          req_id: arenaReqId,
+          models: validModels,
+          prompt,
+          width: width || 1024,
+          height: height || 1024,
+          seed: seed != null ? seed : -1,
+          use_fp16: true,
+          preview_mode: "fast",
+          use_default_steps: useDefaultSteps,
+          steps: 9,
+        },
+      });
+      return true;
+    } catch (err) {
+      setArenaBusy(false);
+      if (onArenaComplete) await onArenaComplete(null, 0);
+      showToast(String(err), true);
+      return false;
+    }
+  }
+
+  function forceResetBusyStates() {
+    if (arenaRunning) {
+      arenaRunning = false;
+      renderArenaModelChecks();
+    }
+    if (videoRunning) {
+      videoRunning = false;
+      syncVideoReadinessBanner();
+    }
+    if (onSyncSendBtn) onSyncSendBtn();
   }
 
   // ==================== VIDEO STUDIO (UNIFIED CONVERSATION STREAM) ====================
@@ -1208,11 +1305,13 @@ export function initStudioModules(ctx) {
         if (!meta) return;
         if (meta.category === "video") {
           closeModelDrawer();
+          if (onPrepareCrossModeSession) onPrepareCrossModeSession("video");
           switchMode("video");
         } else {
           if (onSelectModel) onSelectModel(mid);
           renderModelsView();
           closeModelDrawer();
+          if (onPrepareCrossModeSession) onPrepareCrossModeSession("chat");
           switchMode("chat");
           showToast(`已切换当前生图模型为 ${meta.name}`);
         }
@@ -1226,6 +1325,7 @@ export function initStudioModules(ctx) {
         renderArenaModelChecks();
         renderArenaEmptyPreview();
         closeModelDrawer();
+        if (onPrepareCrossModeSession) onPrepareCrossModeSession("arena");
         switchMode("arena");
         showToast("已加入「模型 PK」对比列表");
         return;
@@ -1350,7 +1450,7 @@ export function initStudioModules(ctx) {
       }
 
       if (ev.type === "arena_model_failed" && ev.model_id) {
-        if (onArenaModelFailed) await onArenaModelFailed(ev.model_id);
+        if (onArenaModelFailed) await onArenaModelFailed(ev.model_id, ev.error);
         return;
       }
 
@@ -1358,17 +1458,20 @@ export function initStudioModules(ctx) {
         setArenaBusy(false);
         const sec = ((Date.now() - arenaStartMs) / 1000).toFixed(1);
         if (onArenaComplete) await onArenaComplete(ev.seed, ev.count);
-        showToast(`模型 PK 完成（${ev.count} 款模型，共享 Seed ${ev.seed}，总计 ${sec}s）`);
+        if (ev.count > 0) {
+          showToast(`模型 PK 完成（${ev.count} 款模型，共享 Seed ${ev.seed}，总计 ${sec}s）`);
+        }
       }
     });
   }
 
   function sendImageToVideo(absPath) {
     if (!absPath) return;
+    if (onPrepareCrossModeSession) onPrepareCrossModeSession("video");
     setVideoRefImage(absPath);
     switchMode("video");
     $("promptInput")?.focus();
-    showToast("已载入该图片作为 LTX-2.3 首帧（图生视频模式）");
+    showToast("已新建视频会话并挂载该图片作为 LTX-2.3 首帧");
   }
 
   bindEvents();
@@ -1386,6 +1489,7 @@ export function initStudioModules(ctx) {
 
   return {
     switchMode,
+    syncModeLockUI,
     openModelDrawer,
     closeModelDrawer,
     toggleModelDrawer,
@@ -1401,6 +1505,8 @@ export function initStudioModules(ctx) {
     startModelDownload,
     cancelModelDownload,
     handleArenaRunOrStop,
+    runArenaSubset,
+    forceResetBusyStates,
     handleVideoRunOrStop,
     pickVideoFirstFrame,
     setVideoRefImage,

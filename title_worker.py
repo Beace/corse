@@ -21,9 +21,13 @@ def _find_q4_snapshot() -> Path | None:
         for cand in sorted(hub_snaps.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
             if (cand / "text_encoder").is_dir() and (cand / "tokenizer").is_dir():
                 return cand
-    # 兜底扫描 models 目录下的任意 q4 / q8 本地权重
-    for name in ("z-image-turbo-mflux-q4", "z-image-turbo-mflux-q8"):
-        cand = MODELS_DIR / name
+    # 兜底扫描 models 与 models/local 目录下的任意 q4 / q8 本地权重
+    for cand in (
+        MODELS_DIR / "local" / "z-image-turbo",
+        MODELS_DIR / "local" / "z-image-turbo-q8",
+        MODELS_DIR / "z-image-turbo-mflux-q4",
+        MODELS_DIR / "z-image-turbo-mflux-q8",
+    ):
         if (cand / "text_encoder").is_dir() and (cand / "tokenizer").is_dir():
             return cand
     return None
