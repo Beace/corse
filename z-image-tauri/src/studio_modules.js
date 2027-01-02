@@ -84,6 +84,7 @@ export function initStudioModules(ctx) {
     onClosePopovers,
     getSharedDimensions,
     hasActiveArenaConversation,
+    hasActiveVideoConversation,
     onCreateArenaRound,
     onArenaSeedResolved,
     onArenaModelStart,
@@ -91,6 +92,13 @@ export function initStudioModules(ctx) {
     onArenaModelDone,
     onArenaModelFailed,
     onArenaComplete,
+    onCreateVideoRound,
+    onVideoStart,
+    onVideoProgress,
+    onVideoPreview,
+    onVideoDone,
+    onVideoCancelled,
+    onVideoError,
     isChatGenerating,
     getActiveImageModelId,
   } = ctx;
@@ -98,7 +106,6 @@ export function initStudioModules(ctx) {
   let currentMode = "chat"; // "chat" | "arena" | "video"
   let drawerOpen = false;
   let catalog = [];
-  let videos = [];
   let diskFreeGb = null;
   let mirrorMode = localStorage.getItem("corse_mirror_mode") === "mirror" ? "mirror" : "official";
 
@@ -114,12 +121,8 @@ export function initStudioModules(ctx) {
 
   // Video state
   let videoRunning = false;
-  let videoStartMs = 0;
-  let videoTimerId = null;
   let videoRefImage = null;
   let videoResolution = "704x480";
-  let activeVideoPath = null;
-  const videoItemCache = new Map(); // path -> HTMLElement (Keyed DOM cache)
 
   // Download state
   let activeDownload = null;
@@ -288,8 +291,16 @@ export function initStudioModules(ctx) {
       mode === "arena" &&
       Boolean(opts.showConversation || (hasActiveArenaConversation && hasActiveArenaConversation()));
 
+    const showVideoConversation =
+      mode === "video" &&
+      Boolean(opts.showConversation || (hasActiveVideoConversation && hasActiveVideoConversation()));
+
     const activePanelKey =
-      mode === "video" ? "video" : mode === "arena" && !showArenaConversation ? "arena" : "chat";
+      mode === "video" && !showVideoConversation
+        ? "video"
+        : mode === "arena" && !showArenaConversation
+        ? "arena"
+        : "chat";
 
     const panels = {
       chat: $("stageChat"),
@@ -333,7 +344,6 @@ export function initStudioModules(ctx) {
       renderArenaEmptyPreview();
     } else if (mode === "video") {
       syncVideoReadinessBanner();
-      refreshVideos();
     }
 
     if (onSwitchMode) onSwitchMode(mode);
@@ -585,6 +595,10 @@ export function initStudioModules(ctx) {
       showToast("对话生图正在运行中，请先等待完成或停止", true);
       return;
     }
+    if (videoRunning) {
+      showToast("视频渲染正在运行中，请先等待完成或停止", true);
+      return;
+    }
 
     const prompt = ($("promptInput")?.value || "").trim();
     if (!prompt) {
@@ -647,12 +661,11 @@ export function initStudioModules(ctx) {
     }
   }
 
-  // ==================== VIDEO STUDIO (LTX-2.3 INLINE STAGE) ====================
+  // ==================== VIDEO STUDIO (UNIFIED CONVERSATION STREAM) ====================
   function syncVideoReadinessBanner() {
     const ltx = findModel("ltx-2.3-video");
     const dlBtn = $("videoGoDownloadBtn");
     const readyBadge = $("videoEngineBadge");
-    const stageBody = $("videoStageBody");
     const installed = Boolean(ltx?.installed);
 
     if (dlBtn) dlBtn.hidden = installed;
@@ -662,9 +675,6 @@ export function initStudioModules(ctx) {
         ? `已就绪 · ${ltx.disk_gb || ltx.size_gb} GB`
         : "尚未下载";
       readyBadge.classList.toggle("ready", installed);
-    }
-    if (stageBody) {
-      stageBody.hidden = !(installed || videoRunning || videos.length > 0);
     }
   }
 
@@ -679,8 +689,12 @@ export function initStudioModules(ctx) {
     if ($("videoStrengthPopVal")) $("videoStrengthPopVal").textContent = strVal;
   }
 
-  function setVideoRefImage(absPath) {
+  function setVideoRefImage(absPath, strength = null) {
     videoRefImage = absPath || null;
+    if (strength != null && $("videoStrengthSlider")) {
+      $("videoStrengthSlider").value = String(strength);
+      syncVideoTuneSummary();
+    }
     const chip = $("videoRefChip");
     const thumb = $("videoRefThumb");
     const modeTag = $("videoModeTag");
@@ -695,6 +709,25 @@ export function initStudioModules(ctx) {
     if (onSyncComposerTop) onSyncComposerTop();
   }
 
+  function setVideoSeed(seed) {
+    const input = $("videoSeedInput");
+    if (!input) return;
+    input.value = seed != null ? String(seed) : "-1";
+  }
+
+  function setVideoResolution(width, height) {
+    if (!width || !height) return;
+    const key = `${width}x${height}`;
+    videoResolution = key;
+    if ($("videoResBtnLabel")) $("videoResBtnLabel").textContent = `${width}×${height}`;
+    const pop = $("videoResPopover");
+    if (pop) {
+      pop.querySelectorAll(".menu-opt").forEach((el) => {
+        el.classList.toggle("selected", el.dataset.vres === key);
+      });
+    }
+  }
+
   async function pickVideoFirstFrame() {
     const selected = await open({
       multiple: false,
@@ -707,24 +740,8 @@ export function initStudioModules(ctx) {
     }
   }
 
-  function updateVideoPhasePills(activePhaseId, completedAll = false) {
-    const activeIdx = VIDEO_PHASES.findIndex((p) => p.id === activePhaseId);
-    document.querySelectorAll(".video-phase-pill[data-phase]").forEach((pill, idx) => {
-      pill.classList.remove("active", "done");
-      if (completedAll || (activeIdx >= 0 && idx < activeIdx)) {
-        pill.classList.add("done");
-      } else if (idx === activeIdx) {
-        pill.classList.add("active");
-      }
-    });
-  }
-
   function setVideoBusy(busy) {
     videoRunning = busy;
-    if (!busy && videoTimerId) {
-      clearInterval(videoTimerId);
-      videoTimerId = null;
-    }
     syncVideoReadinessBanner();
     setEngineStatus(
       busy ? "status-dot busy" : "status-dot ready",
@@ -733,118 +750,19 @@ export function initStudioModules(ctx) {
     if (onSyncSendBtn) onSyncSendBtn();
   }
 
-  function showVideoInPlayer(videoPath, metaText = "") {
-    activeVideoPath = videoPath;
-    const player = $("videoPlayer");
-    const liveImg = $("videoLivePreview");
-    const emptyStage = $("videoStageEmpty");
-    const metaBar = $("videoResultMeta");
-    const finderBtn = $("videoFinderBtn");
-    const openBtn = $("videoOpenSysBtn");
-
-    if (videoPath && player) {
-      if (liveImg) liveImg.hidden = true;
-      if (emptyStage) emptyStage.hidden = true;
-      player.hidden = false;
-      const src = assetUrl(videoPath);
-      if (player.getAttribute("src") !== src) {
-        player.src = src;
-        player.load();
-      }
-      if (metaBar) metaBar.textContent = metaText || videoPath.split("/").pop();
-      if (finderBtn) finderBtn.disabled = false;
-      if (openBtn) openBtn.disabled = false;
-    }
-
-    const strip = $("videoGalleryStrip");
-    if (strip) {
-      strip.querySelectorAll(".video-hist-item").forEach((el) => {
-        el.classList.toggle("active", el.dataset.videoPath === activeVideoPath);
-      });
-    }
-  }
-
-  function renderVideoGallery() {
-    const strip = $("videoGalleryStrip");
-    if (!strip) return;
-
-    const livePaths = new Set(videos.map((v) => v.path));
-    for (const key of videoItemCache.keys()) {
-      if (!livePaths.has(key)) videoItemCache.delete(key);
-    }
-
-    if (!videos.length) {
-      for (const child of Array.from(strip.children)) {
-        if (!child.classList.contains("video-hist-empty")) child.remove();
-      }
-      if (!strip.querySelector(".video-hist-empty")) {
-        const empty = document.createElement("div");
-        empty.className = "video-hist-empty";
-        empty.textContent = "暂无已生成的本地视频（输出路径 outputs/videos/）";
-        strip.appendChild(empty);
-      }
-      return;
-    }
-
-    strip.querySelector(".video-hist-empty")?.remove();
-
-    const desiredNodes = [];
-    for (const v of videos) {
-      let item = videoItemCache.get(v.path);
-      if (!item) {
-        item = document.createElement("button");
-        item.type = "button";
-        item.className = "video-hist-item";
-        item.dataset.videoPath = v.path;
-        item.innerHTML = `
-          <span class="vh-icon">▶</span>
-          <span class="vh-info">
-            <span class="vh-name mono-val"></span>
-            <span class="vh-meta mono-val"></span>
-          </span>
-        `;
-        item._nameEl = item.querySelector(".vh-name");
-        item._metaEl = item.querySelector(".vh-meta");
-        videoItemCache.set(v.path, item);
-      }
-      item.classList.toggle("active", v.path === activeVideoPath);
-      if (item._nameEl.textContent !== v.filename) item._nameEl.textContent = v.filename;
-      const meta = `${v.file_size_mb} MB${v.seed != null ? ` · Seed ${v.seed}` : ""}`;
-      if (item._metaEl.textContent !== meta) item._metaEl.textContent = meta;
-      desiredNodes.push(item);
-    }
-
-    const desiredSet = new Set(desiredNodes);
-    for (const child of Array.from(strip.children)) {
-      if (!desiredSet.has(child)) child.remove();
-    }
-    for (let i = 0; i < desiredNodes.length; i++) {
-      const target = desiredNodes[i];
-      const cur = strip.children[i];
-      if (cur !== target) strip.insertBefore(target, cur || null);
-    }
-  }
-
-  async function refreshVideos() {
-    try {
-      const list = await invoke("list_videos");
-      if (Array.isArray(list)) {
-        videos = list;
-        renderVideoGallery();
-        syncVideoReadinessBanner();
-        if (!activeVideoPath && !videoRunning && videos.length > 0) {
-          showVideoInPlayer(videos[0].path, `${videos[0].filename} · ${videos[0].file_size_mb} MB`);
-        }
-      }
-    } catch (err) {
-      console.error("list_videos failed:", err);
-    }
-  }
-
   async function handleVideoRunOrStop() {
     if (videoRunning) {
       await invoke("cancel_video");
       showToast("正在停止视频渲染进程...");
+      return;
+    }
+
+    if (isChatGenerating && isChatGenerating()) {
+      showToast("对话生图正在运行中，请先等待完成或停止", true);
+      return;
+    }
+    if (arenaRunning) {
+      showToast("「模型 PK」正在运行中，请先等待完成或停止", true);
       return;
     }
 
@@ -872,35 +790,29 @@ export function initStudioModules(ctx) {
     const seed = Number($("videoSeedInput")?.value || -1);
     const lowRam = $("videoLowRamCheck")?.checked ?? true;
     const refStrength = Number($("videoStrengthSlider")?.value || 0.95);
+    const reqId = `vid_${Date.now()}_${reqSeq++}`;
+    const refImgSnap = videoRefImage;
 
-    setVideoBusy(true);
-    videoStartMs = Date.now();
-    updateVideoPhasePills("gemma_encode", false);
-    $("videoProgressWrap").hidden = false;
-    $("videoProgressFill").style.width = "4%";
-    $("videoProgressPct").textContent = "4%";
-    $("videoLogLine").textContent = "正在自动卸载生图显存并启动 LTX-2.3 MLX 视频进程...";
-
-    const player = $("videoPlayer");
-    const liveImg = $("videoLivePreview");
-    const emptyStage = $("videoStageEmpty");
-    if (player) player.hidden = true;
-    if (liveImg) liveImg.hidden = true;
-    if (emptyStage) {
-      emptyStage.hidden = false;
-      emptyStage.textContent = "正在加载 Gemma-3-12B 文本编码器与 LTX-2.3 Distilled 主干...";
+    if (onCreateVideoRound) {
+      await onCreateVideoRound({
+        reqId,
+        prompt,
+        width,
+        height,
+        frames,
+        fps,
+        seed,
+        refImage: refImgSnap,
+        refStrength,
+      });
     }
 
-    videoTimerId = setInterval(() => {
-      const sec = ((Date.now() - videoStartMs) / 1000).toFixed(1);
-      const el = $("videoElapsedLabel");
-      if (el) el.textContent = `${sec}s`;
-    }, 500);
+    setVideoBusy(true);
 
     try {
       await invoke("generate_video", {
         params: {
-          req_id: `vid_${Date.now()}_${reqSeq++}`,
+          req_id: reqId,
           prompt,
           width,
           height,
@@ -908,13 +820,15 @@ export function initStudioModules(ctx) {
           fps,
           seed,
           low_ram: lowRam,
-          ref_image: videoRefImage,
+          ref_image: refImgSnap,
           ref_strength: refStrength,
         },
       });
     } catch (err) {
       setVideoBusy(false);
-      $("videoLogLine").textContent = String(err);
+      if (onVideoError) {
+        await onVideoError({ req_id: reqId, message: String(err) });
+      }
       showToast(String(err), true);
     }
   }
@@ -1262,19 +1176,6 @@ export function initStudioModules(ctx) {
     $("videoFpsSelect")?.addEventListener("change", syncVideoTuneSummary);
     $("videoStrengthSlider")?.addEventListener("input", syncVideoTuneSummary);
 
-    $("videoFinderBtn")?.addEventListener("click", () => {
-      if (activeVideoPath) invoke("reveal_in_finder", { path: activeVideoPath });
-    });
-    $("videoOpenSysBtn")?.addEventListener("click", () => {
-      if (activeVideoPath) invoke("open_in_preview", { path: activeVideoPath });
-    });
-    $("videoGalleryStrip")?.addEventListener("click", (e) => {
-      const item = e.target.closest("[data-video-path]");
-      if (!item) return;
-      const v = videos.find((x) => x.path === item.dataset.videoPath);
-      if (v) showVideoInPlayer(v.path, `${v.filename} · ${v.file_size_mb} MB`);
-    });
-
     // S4 Model Drawer actions
     $("modelsRefreshBtn")?.addEventListener("click", async () => {
       await refreshCatalog();
@@ -1397,39 +1298,22 @@ export function initStudioModules(ctx) {
       if (!ev || !ev.type) return;
 
       if (ev.type === "video_start") {
-        $("videoLogLine").textContent = `开始渲染 ${ev.width}×${ev.height} · ${ev.frames} 帧 (${ev.fps} fps)...`;
-        updateVideoPhasePills("gemma_encode", false);
+        if (onVideoStart) onVideoStart(ev);
       } else if (ev.type === "video_progress") {
-        if (ev.phase) updateVideoPhasePills(ev.phase, false);
-        const pct = Math.max(4, Math.min(99, ev.percent || 4));
-        $("videoProgressFill").style.width = `${pct}%`;
-        $("videoProgressPct").textContent = `${pct}%`;
-        if (ev.log) $("videoLogLine").textContent = ev.log;
+        if (onVideoProgress) onVideoProgress(ev);
       } else if (ev.type === "video_preview" && ev.preview_b64) {
-        const liveImg = $("videoLivePreview");
-        const emptyStage = $("videoStageEmpty");
-        if (liveImg) {
-          liveImg.src = ev.preview_b64;
-          liveImg.hidden = false;
-        }
-        if (emptyStage) emptyStage.hidden = true;
+        if (onVideoPreview) onVideoPreview(ev);
       } else if (ev.type === "video_done") {
         setVideoBusy(false);
-        updateVideoPhasePills(null, true);
-        $("videoProgressFill").style.width = "100%";
-        $("videoProgressPct").textContent = "100%";
-        $("videoLogLine").textContent = `渲染完成！耗时 ${ev.elapsed_sec}s · ${ev.duration_sec}s 音画视频 (${ev.file_size_mb} MB)`;
-        const meta = `${ev.filename} · ${ev.width}×${ev.height} · ${ev.duration_sec}s · ${ev.file_size_mb} MB · 耗时 ${ev.elapsed_sec}s`;
-        showVideoInPlayer(ev.video_path, meta);
-        await refreshVideos();
+        if (onVideoDone) await onVideoDone(ev);
         showToast(`LTX-2.3 音画视频完成 · ${ev.elapsed_sec}s`);
       } else if (ev.type === "video_cancelled") {
         setVideoBusy(false);
-        $("videoLogLine").textContent = ev.message || "已停止视频生成";
+        if (onVideoCancelled) await onVideoCancelled(ev);
         showToast(ev.message || "已停止视频生成");
       } else if (ev.type === "video_error") {
         setVideoBusy(false);
-        $("videoLogLine").textContent = ev.message || "视频生成出错";
+        if (onVideoError) await onVideoError(ev);
         showToast(ev.message || "视频生成出错", true);
       }
     });
@@ -1483,6 +1367,7 @@ export function initStudioModules(ctx) {
     if (!absPath) return;
     setVideoRefImage(absPath);
     switchMode("video");
+    $("promptInput")?.focus();
     showToast("已载入该图片作为 LTX-2.3 首帧（图生视频模式）");
   }
 
@@ -1518,12 +1403,12 @@ export function initStudioModules(ctx) {
     handleArenaRunOrStop,
     handleVideoRunOrStop,
     pickVideoFirstFrame,
-    setInitialVideos(list) {
-      if (Array.isArray(list)) {
-        videos = list;
-        renderVideoGallery();
-        syncVideoReadinessBanner();
-      }
+    setVideoRefImage,
+    setVideoSeed,
+    setVideoResolution,
+    syncVideoTuneSummary,
+    setInitialVideos() {
+      syncVideoReadinessBanner();
     },
     sendImageToVideo,
     getCatalog: () => catalog,

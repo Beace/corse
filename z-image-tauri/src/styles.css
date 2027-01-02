@@ -6528,6 +6528,333 @@ html:not([lang="zh-CN"]) #drawerMirrorBtn {
   display: none;
 }
 
+/* ==================== 左侧栏视频会话缩略图 & 对话流内视频卡片 ==================== */
+.session-thumb-video {
+  position: relative;
+  overflow: hidden;
+  padding: 0;
+  background: var(--surface-lowest);
+  border-color: rgba(56, 189, 248, 0.3);
+}
+
+.session-thumb-video img,
+.session-thumb-video video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  pointer-events: none;
+}
+
+.stv-play-badge {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: rgba(10, 11, 15, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  color: #FFFFFF;
+  font-size: 7px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding-left: 1px;
+}
+
+.session-thumb.is-video-placeholder {
+  position: relative;
+  background: linear-gradient(135deg, #121E26 0%, #151720 100%);
+  border-color: rgba(56, 189, 248, 0.32);
+  color: #7DD3FC;
+}
+
+.session-video-tag {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  color: #BAE6FD;
+  white-space: nowrap;
+}
+
+.shc-video-line {
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: #7DD3FC;
+}
+
+.msg-user-bubble.is-video-bubble {
+  border-color: rgba(56, 189, 248, 0.3);
+}
+
+.msg-video-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px 2px 4px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  color: #BAE6FD;
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.msg-video-chip img {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+}
+
+.msg-video-card {
+  position: relative;
+  max-width: 740px;
+  background: var(--surface-low);
+  border: 1px solid var(--border-strong);
+  border-radius: 13px;
+  overflow: visible;
+  display: flex;
+  flex-direction: column;
+}
+
+.msg-video-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  border-radius: 13px 13px 0 0;
+  background: linear-gradient(90deg, #38BDF8 0%, rgba(56, 189, 248, 0.25) 40%, transparent 100%);
+  pointer-events: none;
+}
+
+.msg-video-card.is-live {
+  border-color: rgba(204, 0, 0, 0.48);
+}
+
+.msg-video-card.is-live::before {
+  background: linear-gradient(90deg, var(--primary) 0%, rgba(204, 0, 0, 0.35) 40%, transparent 100%);
+}
+
+.video-msg-head {
+  min-height: 42px;
+  padding: 8px 13px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.video-msg-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.video-msg-spec {
+  font-size: 12px;
+  color: var(--ink-sub);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.video-msg-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.video-msg-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(204, 0, 0, 0.16);
+  border: 1px solid rgba(204, 0, 0, 0.36);
+  color: var(--on-primary-container);
+}
+
+.video-msg-done-pill {
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(48, 209, 88, 0.12);
+  border: 1px solid rgba(48, 209, 88, 0.26);
+  color: #86EFAC;
+}
+
+.video-msg-stage {
+  position: relative;
+  background: #090A0D;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 260px;
+}
+
+.video-audio-pill {
+  position: absolute;
+  top: 10px;
+  left: 12px;
+  z-index: 2;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(11, 12, 16, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: var(--ink-sub);
+  font-size: 10.5px;
+  pointer-events: none;
+}
+
+.msg-video-player {
+  width: 100%;
+  max-height: 400px;
+  display: block;
+  background: #090A0D;
+}
+
+.video-msg-live-wrap {
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.video-msg-phases {
+  margin-top: 0;
+}
+
+.video-msg-live-stage {
+  position: relative;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #090A0D;
+  min-height: 220px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.video-breath-placeholder {
+  width: 100%;
+  min-height: 220px;
+}
+
+.video-msg-live-img {
+  width: 100%;
+  max-height: 360px;
+  object-fit: contain;
+  display: block;
+  background: #090A0D;
+}
+
+.video-msg-live-img.is-dim {
+  opacity: 0.45;
+  max-height: 220px;
+}
+
+.video-msg-prog {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.video-msg-incomplete {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: center;
+  text-align: center;
+  background: #0D0E12;
+}
+
+.video-incomplete-note {
+  font-size: 12px;
+  color: var(--ink-sub);
+}
+
+.video-msg-foot {
+  min-height: 40px;
+  padding: 6px 13px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.video-msg-metrics {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.video-msg-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.video-starter-hint {
+  margin-top: 14px;
+  padding: 28px 24px;
+  border-radius: 14px;
+  border: 1px dashed var(--border-strong);
+  background: rgba(255, 255, 255, 0.015);
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.video-starter-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: 11px;
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.24);
+  color: #7DD3FC;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.video-starter-icon svg {
+  width: 20px;
+  height: 20px;
+}
+
+.video-starter-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  margin-bottom: 4px;
+}
+
+.video-starter-sub {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink-sub);
+}
+
 /* ==================== Apple HIG 减弱动态效果无障碍降级 ==================== */
 @media (prefers-reduced-motion: reduce) {
   *,

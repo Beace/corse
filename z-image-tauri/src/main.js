@@ -52,14 +52,78 @@ let isGenerating = false;
 let isCancelling = false;
 let pendingGen = null; // { reqId, sessionId, msgId, startMs, stepFrames, currentPreview, percent, statusText, timerId }
 let pendingArena = null; // { reqId, sessionId, msgId, startMs, timerId }
+let pendingVideo = null; // { reqId, sessionId, msgId, startMs, phase, percent, log, timerId }
 let replayState = { msgId: null, timerId: null };
 let reqCounter = 1;
 let inspectSeq = 0;
+
+const VIDEO_PHASES_META = [
+  { id: "gemma_encode", label: "1. Gemma" },
+  { id: "stage1_denoise", label: "2. Stage 1" },
+  { id: "spatial_upscale", label: "3. 2× 超分" },
+  { id: "stage2_refine", label: "4. Stage 2" },
+  { id: "vae_audio_decode", label: "5. VAE 音频" },
+  { id: "ffmpeg_mux", label: "6. MP4" },
+];
 
 function isArenaSession(s) {
   if (!s) return false;
   if (s.session_kind === "arena") return true;
   return Array.isArray(s.messages) && s.messages.some((m) => m.kind === "arena");
+}
+
+function isVideoSession(s) {
+  if (!s) return false;
+  if (s.session_kind === "video") return true;
+  return (
+    Array.isArray(s.messages) &&
+    s.messages.some((m) => m.kind === "video" || Boolean(m.video_path))
+  );
+}
+
+function getLatestVideoAssistantMsg(s) {
+  if (!s || !Array.isArray(s.messages)) return null;
+  for (let i = s.messages.length - 1; i >= 0; i--) {
+    const m = s.messages[i];
+    if (m.role === "assistant" && (m.kind === "video" || m.video_path)) return m;
+  }
+  return null;
+}
+
+function getSessionVideoInfo(s) {
+  const latestVideo = getLatestVideoAssistantMsg(s);
+  const videoMsgs = (s?.messages || []).filter(
+    (m) => m.role === "assistant" && (m.kind === "video" || m.video_path)
+  );
+  const doneMsgs = videoMsgs.filter((m) => m.status === "done" && m.video_path);
+  let thumbSrc = "";
+  let videoPath = "";
+  for (let i = videoMsgs.length - 1; i >= 0; i--) {
+    const m = videoMsgs[i];
+    if (!thumbSrc) {
+      if (m.partial_preview_b64) thumbSrc = m.partial_preview_b64;
+      else if (m.ref_image) thumbSrc = assetUrl(m.ref_image);
+    }
+    if (!videoPath && m.video_path) {
+      videoPath = m.video_path;
+    }
+    if (thumbSrc && videoPath) break;
+  }
+  const durationSec =
+    latestVideo?.duration_sec != null
+      ? latestVideo.duration_sec
+      : latestVideo?.frames && latestVideo?.fps
+      ? Math.round((latestVideo.frames / latestVideo.fps) * 10) / 10
+      : null;
+  return {
+    latestVideo,
+    count: doneMsgs.length || videoMsgs.length,
+    thumbSrc,
+    videoPath,
+    durationSec,
+    isI2V: latestVideo?.video_mode === "i2v" || Boolean(latestVideo?.ref_image),
+    pct: Number(latestVideo?.stopped_percent) || 0,
+  };
 }
 
 function getLatestArenaAssistantMsg(s) {
@@ -664,9 +728,11 @@ function createSessionRowEl(sid) {
 
 function patchSessionRowEl(row, s, inArchive) {
   const arenaSess = isArenaSession(s);
+  const videoSess = !arenaSess && isVideoSession(s);
   row.classList.toggle("active", s.id === activeSessionId);
   row.classList.toggle("is-archived", inArchive);
   row.classList.toggle("is-arena-session", arenaSess);
+  row.classList.toggle("is-video-session", videoSess);
 
   const timeStr = fmtTimeShort(inArchive ? s.archived_at_ms || s.updated_at_ms : s.updated_at_ms || s.created_at_ms);
 
@@ -718,6 +784,65 @@ function patchSessionRowEl(row, s, inArchive) {
         : `<span class="session-pk-tag">PK · ${info.totalCount}模型</span>`;
       row._subEl.innerHTML = `<span>${escapeHtml(timeStr)}</span>${badgeHtml}`;
     }
+  } else if (videoSess) {
+    const info = getSessionVideoInfo(s);
+    const isLiveVideo = Boolean(pendingVideo && pendingVideo.sessionId === s.id);
+    const isVideoInterrupted =
+      !isLiveVideo &&
+      (info.latestVideo?.status === "interrupted" ||
+        info.latestVideo?.status === "cancelled" ||
+        info.latestVideo?.status === "error");
+
+    const vidThumbKey = info.thumbSrc
+      ? `vid-img:${info.thumbSrc}`
+      : info.videoPath
+      ? `vid-mp4:${info.videoPath}`
+      : "vid:empty";
+    if (row.dataset.thumbSrc !== vidThumbKey) {
+      row.dataset.thumbSrc = vidThumbKey;
+      const box = document.createElement("div");
+      if (info.thumbSrc) {
+        box.className = "session-thumb session-thumb-video";
+        box.innerHTML = `<img src="${info.thumbSrc}" alt="" decoding="async" /><span class="stv-play-badge" aria-hidden="true">▶</span>`;
+      } else if (info.videoPath) {
+        box.className = "session-thumb session-thumb-video";
+        box.innerHTML = `<video src="${escapeHtml(assetUrl(info.videoPath))}#t=0.05" muted preload="metadata" playsinline></video><span class="stv-play-badge" aria-hidden="true">▶</span>`;
+      } else {
+        box.className = "session-thumb is-video-placeholder";
+        box.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>`;
+      }
+      row._thumbEl.replaceWith(box);
+      row._thumbEl = box;
+    }
+
+    if (row._titleEl.textContent !== s.title) {
+      row._titleEl.textContent = s.title;
+    }
+
+    const livePct = isLiveVideo ? Math.max(4, Math.min(99, Number(pendingVideo?.percent) || info.pct || 4)) : 0;
+    const subState = isLiveVideo
+      ? `vid-live:${livePct}`
+      : isVideoInterrupted
+      ? "vid-int"
+      : info.count > 1
+      ? `vid-cnt:${info.count}`
+      : info.durationSec != null
+      ? `vid-dur:${Number(info.durationSec).toFixed(1)}`
+      : "vid-done";
+    const subKey = `${timeStr}|${subState}`;
+    if (row.dataset.subKey !== subKey) {
+      row.dataset.subKey = subKey;
+      const badgeHtml = isLiveVideo
+        ? `<span class="session-status-tag live">视频 ${livePct}%</span>`
+        : isVideoInterrupted
+        ? `<span class="session-status-tag">视频中断</span>`
+        : info.count > 1
+        ? `<span class="session-video-tag">视频 · ${info.count}条</span>`
+        : info.durationSec != null
+        ? `<span class="session-video-tag">视频 · ${Number(info.durationSec).toFixed(1)}s</span>`
+        : `<span class="session-video-tag">视频</span>`;
+      row._subEl.innerHTML = `<span>${escapeHtml(timeStr)}</span>${badgeHtml}`;
+    }
   } else {
     const latestImgMsg = [...s.messages].reverse().find((m) => m.image_path || m.partial_preview_b64);
     const latestAssist = [...s.messages].reverse().find((m) => m.role === "assistant");
@@ -743,7 +868,13 @@ function patchSessionRowEl(row, s, inArchive) {
           row._thumbEl.replaceWith(img);
           row._thumbEl = img;
         }
-      } else if (row._thumbEl.tagName === "IMG" || row._thumbEl.classList.contains("session-thumb-mosaic") || row._thumbEl.classList.contains("is-arena-placeholder")) {
+      } else if (
+        row._thumbEl.tagName === "IMG" ||
+        row._thumbEl.classList.contains("session-thumb-mosaic") ||
+        row._thumbEl.classList.contains("is-arena-placeholder") ||
+        row._thumbEl.classList.contains("session-thumb-video") ||
+        row._thumbEl.classList.contains("is-video-placeholder")
+      ) {
         const placeholder = document.createElement("div");
         placeholder.className = "session-thumb";
         placeholder.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>`;
@@ -865,7 +996,11 @@ function renderSessionList() {
 }
 
 async function archiveSession(sid) {
-  if ((isGenerating && pendingGen?.sessionId === sid) || (pendingArena && pendingArena.sessionId === sid)) {
+  if (
+    (isGenerating && pendingGen?.sessionId === sid) ||
+    (pendingArena && pendingArena.sessionId === sid) ||
+    (pendingVideo && pendingVideo.sessionId === sid)
+  ) {
     showToast("正在推理中的会话暂不可归档", true);
     return;
   }
@@ -970,6 +1105,12 @@ function selectSession(sessionId, autoAttachLatest = false, forceReload = false,
     if (syncMode && studioApi && curSess) {
       if (isArenaSession(curSess) && curSess.messages.length > 0) {
         studioApi.switchMode("arena", { showConversation: true });
+      } else if (isVideoSession(curSess) && curSess.messages.length > 0) {
+        studioApi.switchMode("video", { showConversation: true });
+      } else if (curSess.session_kind === "video" && curSess.messages.length === 0) {
+        studioApi.switchMode("video");
+      } else if (curSess.session_kind === "arena" && curSess.messages.length === 0) {
+        studioApi.switchMode("arena");
       } else if (studioApi.getCurrentMode() !== "chat") {
         studioApi.switchMode("chat");
       }
@@ -995,15 +1136,19 @@ function selectSession(sessionId, autoAttachLatest = false, forceReload = false,
       studioApi.switchMode("arena", { showConversation: true });
     } else if (sess.session_kind === "arena" && sess.messages.length === 0) {
       studioApi.switchMode("arena");
+    } else if (isVideoSession(sess) && sess.messages.length > 0) {
+      studioApi.switchMode("video", { showConversation: true });
+    } else if (sess.session_kind === "video" && sess.messages.length === 0) {
+      studioApi.switchMode("video");
     } else {
       studioApi.switchMode("chat");
     }
   }
 
   const latestImgMsg = [...sess.messages].reverse().find((m) => m.image_path);
-  if (autoAttachLatest && !isArenaSession(sess) && latestImgMsg?.image_path) {
+  if (autoAttachLatest && !isArenaSession(sess) && !isVideoSession(sess) && latestImgMsg?.image_path) {
     setRefImage(latestImgMsg.image_path);
-  } else if (!sess.messages.length || isArenaSession(sess)) {
+  } else if (!sess.messages.length || isArenaSession(sess) || isVideoSession(sess)) {
     setRefImage(null);
   }
 
@@ -1028,34 +1173,39 @@ function selectSession(sessionId, autoAttachLatest = false, forceReload = false,
 }
 
 function createNewSession() {
-  if (isGenerating || pendingArena) {
+  if (isGenerating || pendingArena || pendingVideo) {
     showToast("请先等待或停止当前推理任务", true);
     return;
   }
   const curMode = studioApi?.getCurrentMode() || "chat";
   const stayArena = curMode === "arena";
-  if (studioApi && !stayArena && curMode !== "chat") {
+  const stayVideo = curMode === "video";
+  if (studioApi && !stayArena && !stayVideo && curMode !== "chat") {
     studioApi.switchMode("chat");
   }
   sidebarView = "active";
+  const targetKind = stayArena ? "arena" : stayVideo ? "video" : null;
+  const targetTitle = stayArena ? "新模型 PK" : stayVideo ? "新视频创作" : "新对话";
   const existingEmpty = sessions.find((s) => !s.archived && s.messages.length === 0);
   if (existingEmpty) {
-    existingEmpty.session_kind = stayArena ? "arena" : null;
+    existingEmpty.session_kind = targetKind;
+    existingEmpty.title = targetTitle;
     renderSessionList();
     selectSession(existingEmpty.id, false, true, false);
     setRefImage(null);
     if (stayArena) studioApi?.switchMode("arena");
+    else if (stayVideo) studioApi?.switchMode("video");
     $("promptInput").focus();
     return;
   }
   const now = Date.now();
   const s = {
     id: `sess_${now}`,
-    title: stayArena ? "新模型 PK" : "新对话",
+    title: targetTitle,
     created_at_ms: now,
     updated_at_ms: now,
     messages: [],
-    session_kind: stayArena ? "arena" : null,
+    session_kind: targetKind,
     archived: false,
     archived_at_ms: null,
   };
@@ -1067,6 +1217,7 @@ function createNewSession() {
   renderSessionList();
   renderChatFeed();
   if (stayArena) studioApi?.switchMode("arena");
+  else if (stayVideo) studioApi?.switchMode("video");
   $("promptInput").focus();
 }
 
@@ -1640,6 +1791,199 @@ function patchArenaMessageHead(sessionId, msgId) {
   }
 }
 
+function buildVideoPhaseStripHtml(activePhaseId, completedAll = false) {
+  const activeIdx = VIDEO_PHASES_META.findIndex((p) => p.id === activePhaseId);
+  return `
+    <div class="video-phase-strip video-msg-phases">
+      ${VIDEO_PHASES_META.map((p, idx) => {
+        const cls =
+          completedAll || (activeIdx >= 0 && idx < activeIdx)
+            ? "done"
+            : idx === activeIdx
+            ? "active"
+            : "";
+        return `<span class="video-phase-pill ${cls}" data-live-vphase="${escapeHtml(p.id)}">${escapeHtml(p.label)}</span>`;
+      }).join("")}
+    </div>
+  `;
+}
+
+function buildVideoMessageCardHtml(msg) {
+  const isLive = Boolean(pendingVideo && pendingVideo.msgId === msg.id);
+  const isDone = msg.status === "done" && Boolean(msg.video_path);
+  const isIncomplete = !isLive && !isDone;
+  const pct = isLive
+    ? Math.max(4, Math.min(99, Number(pendingVideo.percent) || 4))
+    : Number(msg.stopped_percent) || 0;
+  const elapsedDisplay = isLive
+    ? `${((Date.now() - pendingVideo.startMs) / 1000).toFixed(1)}s`
+    : msg.elapsed_sec != null
+    ? `${msg.elapsed_sec}s`
+    : null;
+  const durDisplay =
+    msg.duration_sec != null
+      ? `${Number(msg.duration_sec).toFixed(1)}s`
+      : msg.frames && msg.fps
+      ? `${(msg.frames / msg.fps).toFixed(1)}s`
+      : null;
+
+  const specParts = [
+    msg.model_name || "LTX-2.3 Distilled",
+    msg.width && msg.height ? `${msg.width}×${msg.height}` : null,
+    msg.frames ? `${msg.frames} 帧` : null,
+    msg.fps ? `${msg.fps}fps` : null,
+    durDisplay,
+  ].filter(Boolean);
+
+  const rightStatus = isLive
+    ? `<span class="video-msg-live-pill mono-val"><span class="gbp-live-dot"></span><span>渲染中 <span id="liveVideoPct">${pct}%</span> · <span id="liveVideoElapsed">${elapsedDisplay}</span></span></span>`
+    : isDone
+    ? `<span class="video-msg-done-pill mono-val">${[elapsedDisplay, msg.file_size_mb != null ? `${msg.file_size_mb} MB` : null].filter(Boolean).join(" · ") || "已完成"}</span>`
+    : `<span class="status-badge-interrupted">${
+        msg.status === "cancelled" ? "已手动停止" : msg.status === "error" ? "生成失败" : "已中断退出"
+      }${pct > 0 ? ` (${pct}%)` : ""}</span>`;
+
+  let bodyHtml = "";
+  if (isLive) {
+    const previewHtml = msg.partial_preview_b64
+      ? `<img id="liveVideoPreviewImg" class="video-msg-live-img" src="${msg.partial_preview_b64}" alt="实时采样帧预览" />`
+      : `<div class="gen-breath-placeholder video-breath-placeholder" id="liveVideoBreath">
+           <div class="gbp-grid" aria-hidden="true"></div>
+           <div class="gbp-aura" aria-hidden="true"></div>
+           <div class="gbp-sweep" aria-hidden="true"></div>
+           <div class="gbp-top">
+             <span class="gbp-chip mono-val"><span class="gbp-live-dot"></span><span>LTX-2.3 VIDEO</span></span>
+             <span class="gbp-dim mono-val">${escapeHtml(msg.width && msg.height ? `${msg.width}×${msg.height}` : "704×480")}</span>
+           </div>
+           <div class="gbp-core">
+             <div class="gbp-rings" aria-hidden="true">
+               <span class="gbp-ring outer"></span>
+               <span class="gbp-ring mid"></span>
+               <span class="gbp-core-dot"></span>
+             </div>
+             <div class="gbp-step mono-val" id="liveVideoStageTitle">${escapeHtml(msg.video_mode === "i2v" ? "I2V 首帧视频生成中" : "T2V 音画视频生成中")}</div>
+             <div class="gbp-sub" id="liveVideoStageSub">Apple MLX 正在渲染视频与 48kHz 同步音轨...</div>
+           </div>
+         </div>`;
+    bodyHtml = `
+      <div class="video-msg-live-wrap">
+        ${buildVideoPhaseStripHtml(pendingVideo.phase || msg.video_phase || "gemma_encode", false)}
+        <div class="video-msg-live-stage" id="liveVideoStageBox">${previewHtml}</div>
+        <div class="video-msg-prog">
+          <div class="gen-progress-row">
+            <span id="liveVideoLogLine" class="video-log-line mono-val">${escapeHtml(pendingVideo.log || "正在启动 LTX-2.3 MLX 视频进程...")}</span>
+            <span class="mono-val" id="liveVideoPctRight">${pct}%</span>
+          </div>
+          <div class="gen-progress-track">
+            <div id="liveVideoFill" class="gen-progress-fill active-sheen" style="width:${pct}%"></div>
+          </div>
+        </div>
+      </div>
+    `;
+  } else if (isDone) {
+    bodyHtml = `
+      <div class="video-msg-stage">
+        <span class="video-audio-pill mono-val">48kHz 音画同步${msg.video_mode === "i2v" ? " · I2V" : " · T2V"}</span>
+        <video class="msg-video-player" controls playsinline preload="metadata" src="${escapeHtml(assetUrl(msg.video_path))}"></video>
+      </div>
+    `;
+  } else {
+    const fallbackPrev = msg.partial_preview_b64 || (msg.ref_image ? assetUrl(msg.ref_image) : "");
+    bodyHtml = `
+      <div class="video-msg-incomplete">
+        ${fallbackPrev ? `<img class="video-msg-live-img is-dim" src="${fallbackPrev}" alt="" />` : ""}
+        <div class="video-incomplete-note">${escapeHtml(msg.badge_text || "本次视频渲染未完成，可点击右下角重试图标按原参数重新生成。")}</div>
+      </div>
+    `;
+  }
+
+  const footParts = [
+    msg.seed != null ? `Seed ${msg.seed}` : null,
+    durDisplay ? `时长 ${durDisplay}` : null,
+    msg.file_size_mb != null ? `${msg.file_size_mb} MB` : null,
+    msg.filename || null,
+  ].filter(Boolean);
+
+  const hasFile = Boolean(msg.video_path);
+
+  return `
+    <article class="msg-video-card ${isLive ? "is-live" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-video-msg-card="1">
+      <div class="video-msg-head">
+        <div class="video-msg-head-left">
+          ${renderModelBadgeHtml("ltx-2.3-video", "sm")}
+          <span class="video-msg-spec mono-val" title="${escapeHtml(specParts.join(" · "))}">${escapeHtml(specParts.join(" · "))}</span>
+        </div>
+        <div class="video-msg-head-right">
+          ${rightStatus}
+        </div>
+      </div>
+      ${bodyHtml}
+      <div class="video-msg-foot">
+        <span class="video-msg-metrics mono-val" title="${escapeHtml(footParts.join(" · "))}">${escapeHtml(footParts.join(" · ") || "outputs/videos/")}</span>
+        <div class="video-msg-actions">
+          <button type="button" class="btn-icon-action btn-icon-xs" data-video-open-sys="${escapeHtml(msg.id)}" data-tip="用系统播放器打开" aria-label="用系统播放器打开" ${hasFile ? "" : "disabled"}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+          </button>
+          <button type="button" class="btn-icon-action btn-icon-xs" data-video-finder="${escapeHtml(msg.id)}" data-tip="在访达中显示" aria-label="在访达中显示" ${hasFile ? "" : "disabled"}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+          </button>
+          <button type="button" class="btn-icon-action btn-icon-xs" data-video-seed="${escapeHtml(msg.id)}" data-tip="${msg.seed != null ? `锁定视频种子 ${escapeHtml(String(msg.seed))}` : "锁定视频种子"}" aria-label="锁定视频种子" ${msg.seed != null ? "" : "disabled"}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          </button>
+          <button type="button" class="btn-icon-action btn-icon-xs" data-retry-video-msg="${escapeHtml(msg.id)}" data-tip="再生成一次" aria-label="再生成一次" ${isLive ? "disabled" : ""}>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+          </button>
+        </div>
+      </div>
+    </article>
+  `;
+}
+
+// 原地更新正在渲染中的视频卡片进度、阶段与实时帧预览，绝不重建同对话内已完成的 <video> / <img>
+function patchLiveVideoCard(sessionId, msgId) {
+  if (!pendingVideo || pendingVideo.sessionId !== sessionId || pendingVideo.msgId !== msgId) return;
+  if (activeSessionId !== sessionId) return;
+
+  const card = $("stageChat")?.querySelector(
+    `.msg-video-card[data-msg-id="${CSS.escape(msgId)}"]`
+  );
+  if (!card) {
+    renderChatFeed(true);
+    return;
+  }
+
+  const pct = Math.max(4, Math.min(99, Number(pendingVideo.percent) || 4));
+  const elapsedStr = `${((Date.now() - pendingVideo.startMs) / 1000).toFixed(1)}s`;
+  const elEl = $("liveVideoElapsed");
+  if (elEl) elEl.textContent = elapsedStr;
+  const pctEl = $("liveVideoPct");
+  if (pctEl) pctEl.textContent = `${pct}%`;
+  const pctR = $("liveVideoPctRight");
+  if (pctR) pctR.textContent = `${pct}%`;
+  const fill = $("liveVideoFill");
+  if (fill) fill.style.width = `${pct}%`;
+  const logEl = $("liveVideoLogLine");
+  if (logEl && pendingVideo.log && logEl.textContent !== pendingVideo.log) {
+    logEl.textContent = pendingVideo.log;
+  }
+
+  const activeIdx = VIDEO_PHASES_META.findIndex((p) => p.id === pendingVideo.phase);
+  card.querySelectorAll("[data-live-vphase]").forEach((pill, idx) => {
+    pill.classList.toggle("done", activeIdx >= 0 && idx < activeIdx);
+    pill.classList.toggle("active", idx === activeIdx);
+  });
+
+  if (pendingVideo.previewB64) {
+    const stageBox = $("liveVideoStageBox");
+    let img = $("liveVideoPreviewImg");
+    if (!img && stageBox) {
+      stageBox.innerHTML = `<img id="liveVideoPreviewImg" class="video-msg-live-img" src="${pendingVideo.previewB64}" alt="实时采样帧预览" />`;
+    } else if (img && img.getAttribute("src") !== pendingVideo.previewB64) {
+      img.src = pendingVideo.previewB64;
+    }
+  }
+}
+
 function renderChatFeed(scrollToBottom = true) {
   const feed = $("chatFeed");
   const stageChat = $("stageChat") || feed;
@@ -1685,6 +2029,14 @@ function renderChatFeed(scrollToBottom = true) {
           .map((id) => renderModelBadgeHtml(id, "xs"))
           .join("");
         leftTagHtml = `<span class="msg-pk-chip"><span class="msg-pk-icons">${icons}</span><span>模型 PK · ${mids.length || 2} 模型</span></span>`;
+      } else if (msg.kind === "video") {
+        if (msg.ref_image) {
+          leftTagHtml = `<span class="msg-video-chip"><img src="${assetUrl(msg.ref_image)}" alt="" /><span>图生视频 (I2V) · 强度 ${Number(
+            msg.ref_strength ?? 0.95
+          ).toFixed(2)}</span></span>`;
+        } else {
+          leftTagHtml = `<span class="msg-video-chip">${renderModelBadgeHtml("ltx-2.3-video", "xs")}<span>文生视频 (T2V)</span></span>`;
+        }
       } else if (msg.ref_image) {
         leftTagHtml = `<span class="msg-ref-badge"><img src="${assetUrl(msg.ref_image)}" alt="" /><span>引用图片 · 重绘 ${Number(
           msg.ref_strength ?? 0.35
@@ -1692,7 +2044,7 @@ function renderChatFeed(scrollToBottom = true) {
       }
       blocks.push(`
         <div class="msg-user-row">
-          <div class="msg-user-bubble ${msg.kind === "arena" ? "is-arena-bubble" : ""}">
+          <div class="msg-user-bubble ${msg.kind === "arena" ? "is-arena-bubble" : msg.kind === "video" ? "is-video-bubble" : ""}">
             <div class="msg-user-head">
               ${leftTagHtml}
               <span>我 · ${escapeHtml(fmtTimeShort(msg.created_at_ms))}</span>
@@ -1703,6 +2055,8 @@ function renderChatFeed(scrollToBottom = true) {
       `);
     } else if (msg.role === "assistant" && msg.kind === "arena") {
       blocks.push(buildArenaMessageCardHtml(msg));
+    } else if (msg.role === "assistant" && (msg.kind === "video" || msg.video_path)) {
+      blocks.push(buildVideoMessageCardHtml(msg));
     } else if (msg.role === "assistant") {
       // 正在进行中的消息直接跳过，由下方实时卡片接管渲染，避免重复
       if (msg.status === "generating" && pendingGen && pendingGen.msgId === msg.id) {
@@ -2409,6 +2763,10 @@ async function handleSendOrStop() {
     showToast("「模型 PK」正在运行中，请先等待完成或停止", true);
     return;
   }
+  if (studioApi && studioApi.isVideoRunning()) {
+    showToast("视频渲染正在运行中，请先等待完成或停止", true);
+    return;
+  }
 
   const prompt = $("promptInput").value.trim();
   if (!prompt) {
@@ -2421,16 +2779,21 @@ async function handleSendOrStop() {
 
   // Ensure active session exists & detect first turn for async background 4-bit title summarization
   let sess = getActiveSession();
-  const isFirstTurn = !sess || sess.messages.length === 0 || sess.title === "新对话";
+  const canReuseActive = Boolean(
+    sess && (sess.messages.length === 0 || (!isArenaSession(sess) && !isVideoSession(sess)))
+  );
   const instantTitle = summarizeTitle(prompt);
-  if (!sess) {
+  let isFirstTurn = false;
+  if (!canReuseActive) {
     const now = Date.now();
+    isFirstTurn = true;
     sess = {
       id: `sess_${now}`,
       title: instantTitle,
       created_at_ms: now,
       updated_at_ms: now,
       messages: [],
+      session_kind: null,
       archived: false,
       archived_at_ms: null,
     };
@@ -2438,6 +2801,12 @@ async function handleSendOrStop() {
     activeSessionId = sess.id;
     sidebarView = "active";
   } else {
+    isFirstTurn =
+      sess.messages.length === 0 ||
+      sess.title === "新对话" ||
+      sess.title === "新模型 PK" ||
+      sess.title === "新视频创作";
+    sess.session_kind = null;
     if (sess.archived) {
       sess.archived = false;
       sess.archived_at_ms = null;
@@ -2655,6 +3024,300 @@ function cleanupPending() {
 function cleanupPendingArena() {
   if (pendingArena?.timerId) clearInterval(pendingArena.timerId);
   pendingArena = null;
+}
+
+function cleanupPendingVideo() {
+  if (pendingVideo?.timerId) clearInterval(pendingVideo.timerId);
+  pendingVideo = null;
+}
+
+// ==================== VIDEO CONVERSATION LIFECYCLE (UNIFIED WITH LEFT SIDEBAR) ====================
+async function createVideoConversationRound({
+  reqId,
+  prompt,
+  width,
+  height,
+  frames,
+  fps,
+  seed,
+  refImage,
+  refStrength,
+}) {
+  closeAllPopovers();
+  stopStepReplay();
+
+  let sess = getActiveSession();
+  const canReuseActive = Boolean(sess && (sess.messages.length === 0 || isVideoSession(sess)));
+  const instantTitle = summarizeTitle(prompt);
+  let isFirstTurn = false;
+
+  if (!canReuseActive) {
+    const now = Date.now();
+    isFirstTurn = true;
+    sess = {
+      id: `sess_vid_${now}`,
+      title: instantTitle,
+      created_at_ms: now,
+      updated_at_ms: now,
+      messages: [],
+      session_kind: "video",
+      archived: false,
+      archived_at_ms: null,
+    };
+    sessions.unshift(sess);
+    activeSessionId = sess.id;
+    sidebarView = "active";
+  } else {
+    isFirstTurn =
+      sess.messages.length === 0 ||
+      sess.title === "新对话" ||
+      sess.title === "新视频创作" ||
+      sess.title === "新模型 PK";
+    sess.session_kind = "video";
+    if (sess.archived) {
+      sess.archived = false;
+      sess.archived_at_ms = null;
+      sidebarView = "active";
+    }
+    if (isFirstTurn) sess.title = instantTitle;
+  }
+
+  if (isFirstTurn) {
+    void invoke("summarize_session_title", {
+      sessionId: sess.id,
+      prompt,
+    }).catch(() => {});
+  }
+
+  const now = Date.now();
+  const videoMode = refImage ? "i2v" : "t2v";
+  const userMsg = {
+    id: `msg_vu_${now}`,
+    role: "user",
+    kind: "video",
+    arena_models: null,
+    arena_results: null,
+    prompt,
+    created_at_ms: now,
+    ref_image: refImage || null,
+    ref_strength: refImage ? refStrength : null,
+    image_path: null,
+    video_path: null,
+    frames,
+    fps,
+    duration_sec: null,
+    video_mode: videoMode,
+    video_phase: null,
+    filename: null,
+    width,
+    height,
+    steps: null,
+    seed: seed >= 0 ? seed : null,
+    model_id: "ltx-2.3-video",
+    model_name: "LTX-2.3 Distilled",
+    quantize: 4,
+    elapsed_sec: null,
+    ttft_ms: null,
+    token_count: null,
+    max_tokens: null,
+    token_speed_tps: null,
+    active_mem_gb: null,
+    peak_mem_gb: null,
+    file_size_mb: null,
+    has_trace: false,
+    status: null,
+    stopped_step: null,
+    stopped_percent: null,
+    badge_text: null,
+    partial_preview_b64: null,
+    partial_trace_path: null,
+    effective_prompt: null,
+    context_mode: null,
+  };
+
+  const assistMsgId = `msg_va_${now}`;
+  const assistMsg = {
+    id: assistMsgId,
+    role: "assistant",
+    kind: "video",
+    arena_models: null,
+    arena_results: null,
+    prompt,
+    created_at_ms: now + 1,
+    ref_image: refImage || null,
+    ref_strength: refImage ? refStrength : null,
+    image_path: null,
+    video_path: null,
+    frames,
+    fps,
+    duration_sec: Math.round((frames / fps) * 100) / 100,
+    video_mode: videoMode,
+    video_phase: "gemma_encode",
+    filename: null,
+    width,
+    height,
+    steps: null,
+    seed: seed >= 0 ? seed : null,
+    model_id: "ltx-2.3-video",
+    model_name: "LTX-2.3 Distilled",
+    quantize: 4,
+    elapsed_sec: 0,
+    ttft_ms: null,
+    token_count: null,
+    max_tokens: null,
+    token_speed_tps: null,
+    active_mem_gb: null,
+    peak_mem_gb: null,
+    file_size_mb: null,
+    has_trace: false,
+    status: "generating",
+    stopped_step: null,
+    stopped_percent: 4,
+    badge_text: null,
+    partial_preview_b64: null,
+    partial_trace_path: null,
+    effective_prompt: null,
+    context_mode: null,
+  };
+
+  sess.messages.push(userMsg, assistMsg);
+  sess.updated_at_ms = now;
+  sessions = [sess, ...sessions.filter((s) => s.id !== sess.id)];
+  await persistSessions();
+
+  $("promptInput").value = "";
+  saveUiSnapshot();
+
+  cleanupPendingVideo();
+  pendingVideo = {
+    reqId,
+    sessionId: sess.id,
+    msgId: assistMsgId,
+    startMs: Date.now(),
+    phase: "gemma_encode",
+    percent: 4,
+    log: "正在自动卸载生图显存并启动 LTX-2.3 MLX 视频进程...",
+    previewB64: null,
+    timerId: setInterval(() => {
+      if (!pendingVideo) return;
+      const lbl = $("liveVideoElapsed");
+      if (lbl) lbl.textContent = `${((Date.now() - pendingVideo.startMs) / 1000).toFixed(1)}s`;
+    }, 300),
+  };
+
+  renderSessionList();
+  if ($("stageVideo")) $("stageVideo").hidden = true;
+  if ($("stageChat")) $("stageChat").hidden = false;
+  renderChatFeed(true);
+  return { sessionId: sess.id, msgId: assistMsgId };
+}
+
+function getPendingVideoMsg() {
+  if (!pendingVideo) return null;
+  const sess = sessions.find((s) => s.id === pendingVideo.sessionId);
+  const msg = sess?.messages.find((m) => m.id === pendingVideo.msgId);
+  return sess && msg ? { sess, msg } : null;
+}
+
+function handleVideoStart(ev) {
+  const ctx = getPendingVideoMsg();
+  if (!ctx || !pendingVideo) return;
+  pendingVideo.phase = "gemma_encode";
+  pendingVideo.percent = 6;
+  pendingVideo.log = `开始渲染 ${ev.width}×${ev.height} · ${ev.frames} 帧 (${ev.fps} fps)...`;
+  ctx.msg.width = ev.width ?? ctx.msg.width;
+  ctx.msg.height = ev.height ?? ctx.msg.height;
+  ctx.msg.frames = ev.frames ?? ctx.msg.frames;
+  ctx.msg.fps = ev.fps ?? ctx.msg.fps;
+  ctx.msg.video_phase = "gemma_encode";
+  patchLiveVideoCard(ctx.sess.id, ctx.msg.id);
+}
+
+function handleVideoProgress(ev) {
+  const ctx = getPendingVideoMsg();
+  if (!ctx || !pendingVideo) return;
+  const prevPct = pendingVideo.percent;
+  if (ev.phase) {
+    pendingVideo.phase = ev.phase;
+    ctx.msg.video_phase = ev.phase;
+  }
+  const pct = Math.max(4, Math.min(99, Number(ev.percent) || prevPct || 4));
+  pendingVideo.percent = pct;
+  ctx.msg.stopped_percent = pct;
+  if (ev.log) pendingVideo.log = ev.log;
+  patchLiveVideoCard(ctx.sess.id, ctx.msg.id);
+  if (pct !== prevPct) {
+    renderSessionList();
+  }
+}
+
+function handleVideoPreview(ev) {
+  const ctx = getPendingVideoMsg();
+  if (!ctx || !pendingVideo || !ev.preview_b64) return;
+  pendingVideo.previewB64 = ev.preview_b64;
+  ctx.msg.partial_preview_b64 = ev.preview_b64;
+  patchLiveVideoCard(ctx.sess.id, ctx.msg.id);
+  renderSessionList();
+}
+
+async function handleVideoDone(ev) {
+  const ctx = getPendingVideoMsg();
+  const totalSec = pendingVideo
+    ? Number(((Date.now() - pendingVideo.startMs) / 1000).toFixed(1))
+    : ev.elapsed_sec ?? null;
+  cleanupPendingVideo();
+  if (!ctx) return;
+
+  Object.assign(ctx.msg, {
+    status: "done",
+    video_path: ev.video_path || null,
+    filename: ev.filename || null,
+    width: ev.width ?? ctx.msg.width,
+    height: ev.height ?? ctx.msg.height,
+    frames: ev.frames ?? ctx.msg.frames,
+    fps: ev.fps ?? ctx.msg.fps,
+    duration_sec: ev.duration_sec ?? ctx.msg.duration_sec,
+    seed: ev.seed ?? ctx.msg.seed,
+    elapsed_sec: ev.elapsed_sec ?? totalSec,
+    file_size_mb: ev.file_size_mb ?? null,
+    video_phase: "ffmpeg_mux",
+    stopped_percent: 100,
+    badge_text: null,
+  });
+  ctx.sess.updated_at_ms = Date.now();
+  await persistSessions();
+  renderSessionList();
+  if (activeSessionId === ctx.sess.id) {
+    renderChatFeed(true);
+  }
+}
+
+async function handleVideoCancelled(ev) {
+  const ctx = getPendingVideoMsg();
+  cleanupPendingVideo();
+  if (!ctx) return;
+  ctx.msg.status = "cancelled";
+  ctx.msg.badge_text = ev?.message || "已手动停止本次视频生成";
+  ctx.sess.updated_at_ms = Date.now();
+  await persistSessions();
+  renderSessionList();
+  if (activeSessionId === ctx.sess.id) {
+    renderChatFeed(false);
+  }
+}
+
+async function handleVideoError(ev) {
+  const ctx = getPendingVideoMsg();
+  cleanupPendingVideo();
+  if (!ctx) return;
+  ctx.msg.status = "error";
+  ctx.msg.badge_text = ev?.message || "视频生成出错";
+  ctx.sess.updated_at_ms = Date.now();
+  await persistSessions();
+  renderSessionList();
+  if (activeSessionId === ctx.sess.id) {
+    renderChatFeed(false);
+  }
 }
 
 // ==================== MULTI-MODEL PK CONVERSATION LIFECYCLE ====================
@@ -3320,7 +3983,11 @@ function bindUIEvents() {
       e.stopPropagation();
       hideSessionHoverCard();
       const sid = delBtn.dataset.delSession;
-      if ((isGenerating && pendingGen?.sessionId === sid) || (pendingArena && pendingArena.sessionId === sid)) {
+      if (
+        (isGenerating && pendingGen?.sessionId === sid) ||
+        (pendingArena && pendingArena.sessionId === sid) ||
+        (pendingVideo && pendingVideo.sessionId === sid)
+      ) {
         showToast("正在推理中的会话暂不可删除", true);
         return;
       }
@@ -3382,6 +4049,16 @@ function bindUIEvents() {
           return names.length
             ? `<div class="shc-pk-line">模型 PK · ${escapeHtml(names.join(" + "))}</div>`
             : `<div class="shc-pk-line">多模型 PK 会话</div>`;
+        })()
+      : isVideoSession(sess)
+      ? (() => {
+          const info = getSessionVideoInfo(sess);
+          const parts = [
+            "LTX-2.3 音画视频",
+            info.isI2V ? "I2V" : "T2V",
+            info.durationSec != null ? `${Number(info.durationSec).toFixed(1)}s` : null,
+          ].filter(Boolean);
+          return `<div class="shc-video-line">${escapeHtml(parts.join(" · "))}</div>`;
         })()
       : "";
 
@@ -3519,7 +4196,7 @@ function bindUIEvents() {
 
     const retryArenaBtn = e.target.closest("[data-retry-arena-msg]");
     if (retryArenaBtn) {
-      if (isGenerating || pendingArena) {
+      if (isGenerating || pendingArena || pendingVideo) {
         showToast("当前已有推理任务正在运行，请先等待或停止", true);
         return;
       }
@@ -3528,6 +4205,50 @@ function bindUIEvents() {
         $("promptInput").value = msg.prompt;
         studioApi?.switchMode("arena", { showConversation: true });
         studioApi?.handleArenaRunOrStop();
+      }
+      return;
+    }
+
+    const vidOpenSysBtn = e.target.closest("[data-video-open-sys]");
+    if (vidOpenSysBtn) {
+      const msg = sess.messages.find((m) => m.id === vidOpenSysBtn.dataset.videoOpenSys);
+      if (msg?.video_path) invoke("open_in_preview", { path: msg.video_path });
+      return;
+    }
+
+    const vidFinderBtn = e.target.closest("[data-video-finder]");
+    if (vidFinderBtn) {
+      const msg = sess.messages.find((m) => m.id === vidFinderBtn.dataset.videoFinder);
+      if (msg?.video_path) invoke("reveal_in_finder", { path: msg.video_path });
+      return;
+    }
+
+    const vidSeedBtn = e.target.closest("[data-video-seed]");
+    if (vidSeedBtn) {
+      const msg = sess.messages.find((m) => m.id === vidSeedBtn.dataset.videoSeed);
+      if (msg?.seed != null) {
+        studioApi?.setVideoSeed(msg.seed);
+        showToast(`已锁定视频种子: ${msg.seed}`);
+      }
+      return;
+    }
+
+    const retryVidBtn = e.target.closest("[data-retry-video-msg]");
+    if (retryVidBtn) {
+      if (isGenerating || pendingArena || pendingVideo) {
+        showToast("当前已有推理任务正在运行，请先等待或停止", true);
+        return;
+      }
+      const msg = sess.messages.find((m) => m.id === retryVidBtn.dataset.retryVideoMsg);
+      if (msg?.prompt) {
+        $("promptInput").value = msg.prompt;
+        if (msg.width && msg.height) studioApi?.setVideoResolution(msg.width, msg.height);
+        if (msg.frames && $("videoFramesSelect")) $("videoFramesSelect").value = String(msg.frames);
+        if (msg.fps && $("videoFpsSelect")) $("videoFpsSelect").value = String(msg.fps);
+        studioApi?.syncVideoTuneSummary?.();
+        studioApi?.setVideoRefImage(msg.ref_image || null, msg.ref_strength ?? null);
+        studioApi?.switchMode("video", { showConversation: true });
+        studioApi?.handleVideoRunOrStop();
       }
       return;
     }
@@ -4625,6 +5346,10 @@ async function bootstrap() {
       const s = getActiveSession();
       return Boolean(s && isArenaSession(s) && s.messages.length > 0);
     },
+    hasActiveVideoConversation: () => {
+      const s = getActiveSession();
+      return Boolean(s && isVideoSession(s) && s.messages.length > 0);
+    },
     onCreateArenaRound: createArenaConversationRound,
     onArenaSeedResolved: handleArenaSeedResolved,
     onArenaModelStart: handleArenaModelStart,
@@ -4632,6 +5357,13 @@ async function bootstrap() {
     onArenaModelDone: handleArenaModelDone,
     onArenaModelFailed: handleArenaModelFailed,
     onArenaComplete: handleArenaComplete,
+    onCreateVideoRound: createVideoConversationRound,
+    onVideoStart: handleVideoStart,
+    onVideoProgress: handleVideoProgress,
+    onVideoPreview: handleVideoPreview,
+    onVideoDone: handleVideoDone,
+    onVideoCancelled: handleVideoCancelled,
+    onVideoError: handleVideoError,
     isChatGenerating: () => isGenerating,
     getActiveImageModelId: () => cfg.model_id,
   });

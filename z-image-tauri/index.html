@@ -175,7 +175,7 @@
                   <div id="arenaEmptyState" class="arena-preview-grid"></div>
                 </div>
 
-                <!-- 模式 3：LTX-2.3 Distilled 本地音画视频内联舞台 -->
+                <!-- 模式 3：LTX-2.3 Distilled 本地音画视频引导舞台（有记录后直接落入左侧统一历史与中栏对话流） -->
                 <div id="stageVideo" class="stage-panel stage-video" hidden>
                   <div class="video-inline-card">
                     <div class="video-inline-head">
@@ -186,7 +186,7 @@
                             <h2 class="video-inline-title">LTX-2.3 Distilled 本地音画同步视频</h2>
                             <span id="videoModeTag" class="arena-seed-pill mono-val">文生视频 (T2V)</span>
                           </div>
-                          <p class="video-inline-sub">Lightricks · 4-bit MLX + 原生 48kHz 音频 · 精简拉取省 39 GB</p>
+                          <p class="video-inline-sub">Lightricks · 4-bit MLX + 原生 48kHz 音频 · 生成记录统一在左侧历史栏管理</p>
                         </div>
                       </div>
                       <div class="video-inline-head-right">
@@ -195,7 +195,7 @@
                       </div>
                     </div>
 
-                    <!-- 6 阶段视频流水线状态条 -->
+                    <!-- 6 阶段视频流水线概览 -->
                     <div class="video-phase-strip">
                       <span class="video-phase-pill" data-phase="gemma_encode">1. Gemma</span>
                       <span class="video-phase-pill" data-phase="stage1_denoise">2. Stage 1</span>
@@ -204,42 +204,15 @@
                       <span class="video-phase-pill" data-phase="vae_audio_decode">5. VAE 音频</span>
                       <span class="video-phase-pill" data-phase="ffmpeg_mux">6. MP4</span>
                     </div>
-
-                    <div id="videoProgressWrap" class="video-progress-wrap" hidden>
-                      <div class="gen-progress-row">
-                        <span id="videoLogLine" class="video-log-line mono-val">准备就绪</span>
-                        <span class="mono-val"><span id="videoElapsedLabel">0.0s</span> · <span id="videoProgressPct">0%</span></span>
-                      </div>
-                      <div class="gen-progress-track">
-                        <div id="videoProgressFill" class="gen-progress-fill active-sheen" style="width:0%"></div>
-                      </div>
-                    </div>
                   </div>
 
-                  <div id="videoStageBody" class="video-stage-body" hidden>
-                    <div class="video-theater">
-                      <div id="videoStageEmpty" class="video-stage-empty">
-                        在底部统一输入框输入画面与声音描述并点击红色发送钮，或在「生图 / 模型 PK」成图上点「转视频」挂载首帧。
-                      </div>
-                      <img id="videoLivePreview" class="video-live-preview" alt="实时采样帧预览" hidden />
-                      <video id="videoPlayer" class="video-player" controls playsinline hidden></video>
+                  <div id="videoStageBody" class="video-starter-hint">
+                    <div class="video-starter-icon" aria-hidden="true">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polygon points="23 7 16 12 23 17 23 7"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>
                     </div>
-
-                    <div class="video-result-bar">
-                      <span id="videoResultMeta" class="mono-val studio-status-text">outputs/videos/</span>
-                      <div class="video-result-actions">
-                        <button id="videoOpenSysBtn" type="button" class="btn-icon-action" data-tip="用系统播放器打开" aria-label="用系统播放器打开" disabled>
-                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-                        </button>
-                        <button id="videoFinderBtn" type="button" class="btn-icon-action" data-tip="在访达中显示" aria-label="在访达中显示" disabled>
-                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-                        </button>
-                      </div>
-                    </div>
-
-                    <div class="video-history-box">
-                      <div class="video-hist-label">本机视频作品记录</div>
-                      <div id="videoGalleryStrip" class="video-gallery-strip"></div>
+                    <div class="video-starter-copy">
+                      <div class="video-starter-title">在当前对话流中创作本地音画视频</div>
+                      <div class="video-starter-sub">在底部输入框描述镜头动态与环境声音，或在任意图片卡片点击「转视频」挂载首帧；所有视频创作均会与生图、模型 PK 一样自动保存在左侧历史栏中。</div>
                     </div>
                   </div>
                 </div>

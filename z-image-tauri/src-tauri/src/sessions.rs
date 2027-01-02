@@ -51,7 +51,7 @@ pub struct ChatMessage {
     pub prompt: String,
     pub created_at_ms: u64,
     #[serde(default)]
-    pub kind: Option<String>, // None | "single" | "arena"
+    pub kind: Option<String>, // None | "single" | "arena" | "video"
     #[serde(default)]
     pub arena_models: Option<Vec<String>>,
     #[serde(default)]
@@ -62,6 +62,18 @@ pub struct ChatMessage {
     pub ref_strength: Option<f64>,
     #[serde(default)]
     pub image_path: Option<String>,
+    #[serde(default)]
+    pub video_path: Option<String>,
+    #[serde(default)]
+    pub frames: Option<u32>,
+    #[serde(default)]
+    pub fps: Option<u32>,
+    #[serde(default)]
+    pub duration_sec: Option<f64>,
+    #[serde(default)]
+    pub video_mode: Option<String>, // "t2v" | "i2v"
+    #[serde(default)]
+    pub video_phase: Option<String>,
     #[serde(default)]
     pub filename: Option<String>,
     #[serde(default)]
@@ -122,7 +134,7 @@ pub struct ChatSession {
     pub updated_at_ms: u64,
     pub messages: Vec<ChatMessage>,
     #[serde(default)]
-    pub session_kind: Option<String>, // None | "chat" | "arena"
+    pub session_kind: Option<String>, // None | "chat" | "arena" | "video"
     #[serde(default)]
     pub archived: bool,
     #[serde(default)]
@@ -144,11 +156,13 @@ impl SessionStore {
     }
 
     pub fn load_or_migrate(&self) -> Vec<ChatSession> {
-        if self.store_file.is_file() {
-            if let Ok(raw) = fs::read_to_string(&self.store_file) {
-                if let Ok(mut sessions) = serde_json::from_str::<Vec<ChatSession>>(&raw) {
+        let mut sessions = if self.store_file.is_file() {
+            fs::read_to_string(&self.store_file)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Vec<ChatSession>>(&raw).ok())
+                .map(|mut loaded| {
                     // Refresh has_trace for both single-model and multi-model PK messages
-                    for s in &mut sessions {
+                    for s in &mut loaded {
                         for m in &mut s.messages {
                             if let Some(ref p) = m.image_path {
                                 m.has_trace = self.trace_path_for(Path::new(p)).is_file();
@@ -156,23 +170,228 @@ impl SessionStore {
                             if let Some(ref mut results) = m.arena_results {
                                 for item in results.iter_mut() {
                                     if let Some(ref p) = item.image_path {
-                                        item.has_trace = self.trace_path_for(Path::new(p)).is_file();
+                                        item.has_trace =
+                                            self.trace_path_for(Path::new(p)).is_file();
                                     }
                                 }
                             }
                         }
                     }
-                    sessions.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
-                    return sessions;
+                    loaded
+                })
+                .unwrap_or_default()
+        } else {
+            self.migrate_existing_outputs()
+        };
+
+        let mut dirty = !self.store_file.is_file() && !sessions.is_empty();
+        if self.migrate_orphan_videos(&mut sessions) {
+            dirty = true;
+        }
+
+        sessions.sort_by(|a, b| b.updated_at_ms.cmp(&a.updated_at_ms));
+        if dirty {
+            let _ = self.save(&sessions);
+        }
+        sessions
+    }
+
+    fn migrate_orphan_videos(&self, sessions: &mut Vec<ChatSession>) -> bool {
+        let videos_dir = self.outputs_dir.join("videos");
+        let Ok(rd) = fs::read_dir(&videos_dir) else {
+            return false;
+        };
+
+        let marker_file = self.outputs_dir.join(".migrated_videos.json");
+        let mut migrated_names: std::collections::HashSet<String> = fs::read_to_string(&marker_file)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+            .map(|v| v.into_iter().collect())
+            .unwrap_or_default();
+
+        let mut referenced_paths: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for s in sessions.iter() {
+            for m in &s.messages {
+                if let Some(ref vp) = m.video_path {
+                    referenced_paths.insert(vp.clone());
                 }
             }
         }
 
-        let migrated = self.migrate_existing_outputs();
-        if !migrated.is_empty() {
-            let _ = self.save(&migrated);
+        let mut mp4s: Vec<(u64, PathBuf, u64)> = Vec::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let is_mp4 = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("mp4"))
+                .unwrap_or(false);
+            if !is_mp4 {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let ts = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or_else(now_ms);
+            mp4s.push((ts, path, meta.len()));
         }
-        migrated
+
+        if mp4s.is_empty() {
+            return false;
+        }
+        mp4s.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let mut imported_any = false;
+        let mut marker_dirty = false;
+
+        for (idx, (ts, path, byte_len)) in mp4s.into_iter().enumerate() {
+            let path_str = path.to_string_lossy().to_string();
+            let filename = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("video.mp4")
+                .to_string();
+
+            if referenced_paths.contains(&path_str) {
+                if migrated_names.insert(filename) {
+                    marker_dirty = true;
+                }
+                continue;
+            }
+            if migrated_names.contains(&filename) {
+                continue;
+            }
+
+            let file_size_mb = ((byte_len as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0;
+            let seed = extract_seed_from_filename(&filename);
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("video")
+                .to_string();
+            let title = format!("LTX-2.3 视频 · {}", stem.trim_start_matches("ltx23_"));
+            let prompt = format!("历史生成视频 · {}", filename);
+
+            let user_msg = ChatMessage {
+                id: format!("msg_vu_{}_{}", ts, idx),
+                role: "user".to_string(),
+                prompt: prompt.clone(),
+                created_at_ms: ts.saturating_sub(1000),
+                kind: Some("video".to_string()),
+                arena_models: None,
+                arena_results: None,
+                ref_image: None,
+                ref_strength: None,
+                image_path: None,
+                video_path: None,
+                frames: None,
+                fps: None,
+                duration_sec: None,
+                video_mode: Some("t2v".to_string()),
+                video_phase: None,
+                filename: None,
+                width: None,
+                height: None,
+                steps: None,
+                seed,
+                model_id: Some("ltx-2.3-video".to_string()),
+                model_name: Some("LTX-2.3 Distilled".to_string()),
+                quantize: Some(4),
+                elapsed_sec: None,
+                ttft_ms: None,
+                token_count: None,
+                max_tokens: None,
+                token_speed_tps: None,
+                active_mem_gb: None,
+                peak_mem_gb: None,
+                file_size_mb: None,
+                has_trace: false,
+                status: None,
+                stopped_step: None,
+                stopped_percent: None,
+                badge_text: None,
+                partial_preview_b64: None,
+                partial_trace_path: None,
+                effective_prompt: None,
+                context_mode: None,
+            };
+
+            let assistant_msg = ChatMessage {
+                id: format!("msg_va_{}_{}", ts, idx),
+                role: "assistant".to_string(),
+                prompt,
+                created_at_ms: ts,
+                kind: Some("video".to_string()),
+                arena_models: None,
+                arena_results: None,
+                ref_image: None,
+                ref_strength: None,
+                image_path: None,
+                video_path: Some(path_str),
+                frames: None,
+                fps: Some(24),
+                duration_sec: None,
+                video_mode: Some("t2v".to_string()),
+                video_phase: None,
+                filename: Some(filename.clone()),
+                width: None,
+                height: None,
+                steps: None,
+                seed,
+                model_id: Some("ltx-2.3-video".to_string()),
+                model_name: Some("LTX-2.3 Distilled".to_string()),
+                quantize: Some(4),
+                elapsed_sec: None,
+                ttft_ms: None,
+                token_count: None,
+                max_tokens: None,
+                token_speed_tps: None,
+                active_mem_gb: None,
+                peak_mem_gb: None,
+                file_size_mb: Some(file_size_mb),
+                has_trace: false,
+                status: Some("done".to_string()),
+                stopped_step: None,
+                stopped_percent: Some(100),
+                badge_text: None,
+                partial_preview_b64: None,
+                partial_trace_path: None,
+                effective_prompt: None,
+                context_mode: None,
+            };
+
+            sessions.push(ChatSession {
+                id: format!("sess_vid_mig_{}_{}", ts, idx),
+                title,
+                created_at_ms: ts,
+                updated_at_ms: ts,
+                messages: vec![user_msg, assistant_msg],
+                session_kind: Some("video".to_string()),
+                archived: false,
+                archived_at_ms: None,
+            });
+
+            migrated_names.insert(filename);
+            imported_any = true;
+            marker_dirty = true;
+        }
+
+        if marker_dirty {
+            let mut list: Vec<String> = migrated_names.into_iter().collect();
+            list.sort();
+            if let Ok(json_str) = serde_json::to_string_pretty(&list) {
+                let _ = fs::create_dir_all(&self.outputs_dir);
+                let _ = fs::write(&marker_file, json_str);
+            }
+        }
+
+        imported_any
     }
 
     pub fn save(&self, sessions: &[ChatSession]) -> Result<(), String> {
@@ -307,6 +526,12 @@ impl SessionStore {
                 ref_image: ref_image.clone(),
                 ref_strength,
                 image_path: None,
+                video_path: None,
+                frames: None,
+                fps: None,
+                duration_sec: None,
+                video_mode: None,
+                video_phase: None,
                 filename: None,
                 width: None,
                 height: None,
@@ -345,6 +570,12 @@ impl SessionStore {
                 ref_image,
                 ref_strength,
                 image_path: Some(path.to_string_lossy().to_string()),
+                video_path: None,
+                frames: None,
+                fps: None,
+                duration_sec: None,
+                video_mode: None,
+                video_phase: None,
                 filename: Some(filename),
                 width: Some(width),
                 height: Some(height),
@@ -428,4 +659,36 @@ pub fn extract_seed_from_filename(name: &str) -> Option<i64> {
     let rest = &name[idx + 5..];
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse::<i64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn orphan_videos_migrate_once_and_do_not_resurrect() {
+        let tmp = std::env::temp_dir().join(format!("corse_vid_mig_{}", now_ms()));
+        let vids = tmp.join("videos");
+        fs::create_dir_all(&vids).unwrap();
+        let mp4 = vids.join("ltx23_20270101_171105_seed94665.mp4");
+        fs::write(&mp4, vec![0u8; 4096]).unwrap();
+
+        let store = SessionStore::new(tmp.clone());
+        let loaded = store.load_or_migrate();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].session_kind.as_deref(), Some("video"));
+        assert_eq!(loaded[0].messages.len(), 2);
+        assert_eq!(
+            loaded[0].messages[1].video_path.as_deref(),
+            Some(mp4.to_string_lossy().as_ref())
+        );
+        assert_eq!(loaded[0].messages[1].seed, Some(94665));
+
+        // Simulate user deleting the migrated session from the sidebar
+        store.save(&[]).unwrap();
+        let reloaded = store.load_or_migrate();
+        assert!(reloaded.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }
