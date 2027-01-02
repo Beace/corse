@@ -274,8 +274,8 @@ fn set_window_mode(app: AppHandle, mode: String) -> Result<(), String> {
         return Ok(());
     };
     if mode == "welcome" {
-        let _ = win.set_min_size(Some(tauri::LogicalSize::new(740.0, 540.0)));
-        let _ = win.set_size(tauri::LogicalSize::new(780.0, 580.0));
+        let _ = win.set_min_size(Some(tauri::LogicalSize::new(880.0, 620.0)));
+        let _ = win.set_size(tauri::LogicalSize::new(1120.0, 760.0));
         let _ = win.center();
     } else {
         let _ = win.set_min_size(Some(tauri::LogicalSize::new(1080.0, 700.0)));

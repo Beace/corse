@@ -595,8 +595,8 @@ function renderModelPopover(catalog) {
 function selectImageModel(modelId, quantOverride = null) {
   const meta = modelCatalog.find((m) => m.id === modelId);
   if (meta && !meta.installed) {
-    studioApi?.openModelDrawer();
-    showToast(`「${meta.name}」尚未下载，请在此点击一键部署`);
+    onboardingApi?.openOnboarding(1, { compactWindow: false, mode: "add", focusModelId: modelId });
+    showToast(`「${meta.name}」尚未安装，已打开安装引导页`);
     return false;
   }
   cfg.model_id = modelId || "z-image-turbo";
@@ -608,9 +608,11 @@ function selectImageModel(modelId, quantOverride = null) {
     if (cfg.quantize === 8) cfg.model_id = "z-image-turbo-q8";
     cfg.steps = 9;
   } else if (meta) {
-    cfg.quantize = cfg.model_id === "flux3-image-klein" ? 6 : 4;
+    cfg.quantize = Number(meta.quantize) || (cfg.model_id === "flux3-image-klein" ? 6 : 4);
     cfg.steps = meta.default_steps || 8;
-    if (!meta.supports_img2img && cfg.ref_image) {
+    if (meta.requires_ref_image && !cfg.ref_image) {
+      showToast(`${meta.name} 为指令改图模型，请先挂载一张参考图再发送修改指令`);
+    } else if (!meta.supports_img2img && cfg.ref_image) {
       showToast(`${meta.name} 当前以文生图为主，已提示保留参考图设置`);
     }
   }
@@ -5632,9 +5634,15 @@ function bindUIEvents() {
     closeAllPopovers();
   });
 
-  // Model selection (方案 M1：分组紧凑独立行列表 + 底部模型库抽屉入口)
+  // Model selection (方案 M1：分组紧凑独立行列表 + 底部「+ 新增模型」与「模型库」双入口)
   $("quantPopover").addEventListener("click", (e) => {
     e.stopPropagation();
+    const addModelBtn = e.target.closest("[data-add-model]");
+    if (addModelBtn) {
+      closeAllPopovers();
+      onboardingApi?.openOnboarding(1, { compactWindow: false, mode: "add" });
+      return;
+    }
     const openModelsBtn = e.target.closest("[data-open-models]");
     if (openModelsBtn) {
       closeAllPopovers();
@@ -6481,7 +6489,10 @@ async function bootstrap() {
       onboardingApi?.handleDownloadEvent(ev);
     },
     onReopenOnboarding: () => {
-      onboardingApi?.openOnboarding(1, { compactWindow: false });
+      onboardingApi?.openOnboarding(1, { compactWindow: false, mode: "add" });
+    },
+    onOpenAddModel: (focusModelId = null) => {
+      onboardingApi?.openOnboarding(1, { compactWindow: false, mode: "add", focusModelId });
     },
     onMirrorChange: (mode) => {
       onboardingApi?.setMirrorMode(mode, true);
@@ -6600,6 +6611,7 @@ async function bootstrap() {
     if (info.disk_free_gb != null) {
       studioApi.setDiskFreeGb(info.disk_free_gb);
     }
+    studioApi.setHardwareInfo(info);
     onboardingApi.syncAppInfo(info);
 
     if (info.engine_ready) {

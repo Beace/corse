@@ -16,7 +16,6 @@ export function renderModelPickerPopover(containerEl, opts = {}) {
     mode = "single", // "single" | "multi"
     catalog = [],
     activeModelId = "z-image-turbo",
-    activeQuantize = 4,
     selectedIds = new Set(),
     disabled = false,
   } = opts;
@@ -28,7 +27,8 @@ export function renderModelPickerPopover(containerEl, opts = {}) {
     : [
         {
           id: "z-image-turbo",
-          name: "Z-Image-Turbo (6B)",
+          name: "Z-Image-Turbo 4-bit (6B)",
+          group_label: "写实与通用",
           default_steps: 9,
           size_gb: 5.5,
           disk_gb: 5.5,
@@ -39,7 +39,6 @@ export function renderModelPickerPopover(containerEl, opts = {}) {
 
   const readyModels = list.filter((m) => m.installed);
   const extraModels = list.filter((m) => !m.installed);
-  const totalCount = catalog.length || list.length;
   const selectedReadyCount = readyModels.filter((m) => selectedIds.has(m.id)).length;
 
   const renderRow = (m) => {
@@ -50,6 +49,7 @@ export function renderModelPickerPopover(containerEl, opts = {}) {
       : Boolean(m.installed && activeModelId === m.id);
     const sizeGb = String(m.disk_gb || m.size_gb || "—");
     const steps = m.default_steps || 8;
+    const groupLabel = m.group_label || vis.groupLabel || "";
 
     const subText = m.installed
       ? `${sizeGb} GB · ${steps} 步 · ${vis.tagline}`
@@ -57,7 +57,7 @@ export function renderModelPickerPopover(containerEl, opts = {}) {
 
     let rightControlHtml = "";
     if (!m.installed) {
-      rightControlHtml = `<span class="m1-dl-pill">↓ ${escapeHtml(String(m.size_gb || "—"))} GB</span>`;
+      rightControlHtml = `<span class="m1-dl-pill">未安装 · ↓ ${escapeHtml(String(m.size_gb || "—"))} GB</span>`;
     } else if (isMulti) {
       rightControlHtml = `
         <span class="m1-pk-check ${isSel ? "checked" : ""}" aria-hidden="true">
@@ -66,14 +66,13 @@ export function renderModelPickerPopover(containerEl, opts = {}) {
       `;
     } else {
       rightControlHtml = isSel
-        ? `<span class="m1-tag active-pill">使用中</span>`
-        : `<span class="m1-tag ready">已就绪</span>`;
+        ? `<span class="m1-tag active-pill">✓ 使用中</span>`
+        : `<span class="m1-tag ready">✓ 已安装</span>`;
     }
 
-    const extraBadgeHtml =
-      (m.id === "z-image-turbo" || m.id === "z-image-turbo-q8") && vis.badgeTag
-        ? `<span class="m1-tag">${escapeHtml(vis.badgeTag)}</span>`
-        : "";
+    const groupBadgeHtml = groupLabel
+      ? `<span class="m1-tag m1-tag-group">${escapeHtml(groupLabel)}</span>`
+      : "";
 
     const rowDisabledCls = isMulti && disabled && m.installed ? " is-disabled" : "";
     const rowRole = isMulti ? "checkbox" : "button";
@@ -90,7 +89,7 @@ export function renderModelPickerPopover(containerEl, opts = {}) {
           <div class="m1-row-top">
             <span class="m1-name">${escapeHtml(vis.title)}</span>
             <span class="m1-tag mono-val">${escapeHtml(vis.paramTag)}</span>
-            ${extraBadgeHtml}
+            ${groupBadgeHtml}
           </div>
           <div class="m1-sub ${m.installed ? "mono-val" : ""}">${escapeHtml(subText)}</div>
         </div>
@@ -103,27 +102,44 @@ export function renderModelPickerPopover(containerEl, opts = {}) {
     ? `已选 ${selectedReadyCount}/${readyModels.length} 款参与 PK`
     : `${readyModels.length} 款已装`;
 
-  const readySectionHtml = `
-    <div class="m1-sec-head">
-      <span>${isMulti ? "本机就绪 · 点击多选参与模型 PK" : "本机就绪 · 立即可用"}</span>
-      <span class="mono-val m1-sec-count">${readyCountLabel}</span>
-    </div>
-    ${readyModels.map(renderRow).join("")}
-  `;
-
-  const extraSectionHtml = extraModels.length
+  const readySectionHtml = readyModels.length
     ? `
-      <div class="m1-sec-head is-extra">
-        <span>扩展生图模型 · 未下载</span>
-        <span class="mono-val">ModelScope / HF 镜像</span>
+      <div class="m1-sec-head">
+        <span>${isMulti ? "本机已安装 · 点击多选参与模型 PK" : "本机已安装 · 立即可用"}</span>
+        <span class="mono-val m1-sec-count">${readyCountLabel}</span>
       </div>
-      ${extraModels.map(renderRow).join("")}
+      ${readyModels.map(renderRow).join("")}
     `
     : "";
 
+  // 当已有本机模型时，未安装模型收敛为紧凑引导（点击「+ 新增模型」打开全量分类安装向导），保持弹层高度优雅；0 模型时展示前 4 款起步模型
+  const extraSectionHtml =
+    readyModels.length === 0 && extraModels.length
+      ? `
+        <div class="m1-sec-head is-extra">
+          <span>未安装 · 推荐本地模型一键安装</span>
+          <span class="mono-val">共 ${extraModels.length} 款未安装</span>
+        </div>
+        ${extraModels.slice(0, 4).map(renderRow).join("")}
+      `
+      : extraModels.length > 0
+      ? `
+        <button type="button" class="m1-discover-row" data-add-model="1">
+          <span class="m1-discover-ico" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          </span>
+          <span class="m1-discover-text">
+            <span class="m1-discover-title">发现并安装更多本地模型</span>
+            <span class="m1-discover-sub">已安装 ${readyModels.length} 款 · 另有 ${extraModels.length} 款未安装可一键添加</span>
+          </span>
+          <span class="m1-discover-arrow mono-val">${extraModels.length} 未安装 →</span>
+        </button>
+      `
+      : "";
+
   const footerLeftHtml = isMulti
-    ? `<span>32GB 显存串行切换 · 零 OOM 公平对比</span>`
-    : `${renderModelBadgeHtml("ltx-2.3-video", "xs")}<span>含 LTX-2.3 音画视频等全部 ${totalCount} 款模型</span>`;
+    ? `<span>按本机统一内存串行切换 · 零 OOM</span>`
+    : `${renderModelBadgeHtml("ltx-2.3-video", "xs")}<span>共收录 ${catalog.length || list.length} 款 MLX 模型</span>`;
 
   containerEl.innerHTML = `
     <div class="m1-body">
@@ -134,7 +150,13 @@ export function renderModelPickerPopover(containerEl, opts = {}) {
       <span class="m1-footer-left">
         ${footerLeftHtml}
       </span>
-      <button type="button" class="m1-footer-btn" data-open-models="1">打开模型库 →</button>
+      <div class="m1-footer-actions">
+        <button type="button" class="m1-footer-btn m1-footer-btn-add" data-add-model="1">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          <span>新增模型</span>
+        </button>
+        <button type="button" class="m1-footer-btn" data-open-models="1">模型库 →</button>
+      </div>
     </div>
   `;
 }

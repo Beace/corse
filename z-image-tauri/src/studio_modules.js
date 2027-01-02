@@ -1,6 +1,8 @@
 // Corse Studio Modules: Unified S1 Mode Switcher (Chat / Arena PK / Video) & S4 Sliding Model Hub Drawer
 // Strictly adheres to Corse Keyed DOM reconciliation (zero innerHTML rebuilds on image/media lists)
 import {
+  MODEL_GROUPS,
+  evaluateModelHardwareFit,
   getModelVisual,
   renderModelBadgeHtml,
   renderModelScopeIconHtml,
@@ -22,8 +24,18 @@ const SHORT_MODEL_LABELS = {
   "z-image-turbo-q8": "Z-Image 8-bit",
   "flux3-image-klein": "FLUX.3",
   "qwen-image-2.1-turbo": "Qwen-2.1",
-  "flux2-klein-4b": "FLUX.2",
+  "flux2-klein-4b": "FLUX.2 4B",
+  "flux2-klein-9b": "FLUX.2 9B",
   "krea-2": "Krea 2",
+  "iris-3b-turbo": "Iris-3B",
+  "ideogram-4.6-dev": "Ideogram 4.6",
+  "ming-image-design": "Ming-Image",
+  "ernie-image-turbo": "ERNIE",
+  "moss-image-sft": "MOSS",
+  "anima-turbo": "Anima",
+  "anima-aesthetic": "Anima Aes",
+  "flux1-kontext-dev": "Kontext",
+  "fibo-2.0-edit-turbo": "FIBO Edit",
   "ltx-2.3-video": "LTX-2.3",
 };
 
@@ -32,8 +44,18 @@ const ARENA_PREVIEW_GRADIENTS = {
   "z-image-turbo-q8": "linear-gradient(135deg, #2B1328, #6C1B36, #141728)",
   "flux3-image-klein": "linear-gradient(135deg, #161C2B, #392431, #13141A)",
   "flux2-klein-4b": "linear-gradient(135deg, #161B24, #283447, #111318)",
+  "flux2-klein-9b": "linear-gradient(135deg, #151B28, #2E3D59, #111318)",
   "qwen-image-2.1-turbo": "linear-gradient(135deg, #1B1830, #3A2E66, #13141C)",
   "krea-2": "linear-gradient(135deg, #281622, #572540, #16141A)",
+  "iris-3b-turbo": "linear-gradient(135deg, #13222A, #254B58, #12151C)",
+  "ideogram-4.6-dev": "linear-gradient(135deg, #2A1624, #592646, #15141C)",
+  "ming-image-design": "linear-gradient(135deg, #132030, #23466E, #12151E)",
+  "ernie-image-turbo": "linear-gradient(135deg, #141B30, #283B74, #12141E)",
+  "moss-image-sft": "linear-gradient(135deg, #15251E, #234A39, #121716)",
+  "anima-turbo": "linear-gradient(135deg, #2B1A14, #63341E, #171418)",
+  "anima-aesthetic": "linear-gradient(135deg, #291826, #5C2B54, #16141B)",
+  "flux1-kontext-dev": "linear-gradient(135deg, #172126, #2A4552, #12151A)",
+  "fibo-2.0-edit-turbo": "linear-gradient(135deg, #142620, #205240, #121716)",
 };
 
 const $ = (id) => document.getElementById(id);
@@ -53,14 +75,10 @@ export function shortModelLabel(modelId, quantize) {
   if (modelId === "z-image-turbo") {
     return `Z-Image · ${quantize === 8 ? 8 : 4}-bit`;
   }
-  const base =
-    modelId === "flux3-image-klein"
-      ? "FLUX.3 Klein"
-      : modelId === "flux2-klein-4b"
-      ? "FLUX.2 Klein"
-      : SHORT_MODEL_LABELS[modelId] || modelId;
-  if (modelId === "flux3-image-klein") return `${base} · 6-bit`;
-  return `${base} · 4-bit`;
+  const vis = getModelVisual(modelId);
+  const base = vis?.shortTitle || SHORT_MODEL_LABELS[modelId] || modelId;
+  const q = quantize || (modelId === "flux3-image-klein" ? 6 : ["iris-3b-turbo", "anima-turbo", "anima-aesthetic"].includes(modelId) ? 8 : 4);
+  return `${base} · ${q}-bit`;
 }
 
 export function initStudioModules(ctx) {
@@ -78,6 +96,7 @@ export function initStudioModules(ctx) {
     onCatalogUpdated,
     onDownloadEvent,
     onReopenOnboarding,
+    onOpenAddModel,
     onMirrorChange,
     onSyncSendBtn,
     onTogglePopover,
@@ -107,7 +126,9 @@ export function initStudioModules(ctx) {
 
   let currentMode = "chat"; // "chat" | "arena" | "video"
   let drawerOpen = false;
+  let drawerCategory = "all"; // "all" | "installed" | "photoreal" | "design" | "anime" | "editing" | "video"
   let catalog = [];
+  let hardwareInfo = null;
   let diskFreeGb = null;
   let mirrorMode = localStorage.getItem("corse_mirror_mode") === "mirror" ? "mirror" : "official";
 
@@ -129,6 +150,7 @@ export function initStudioModules(ctx) {
   // Download state
   let activeDownload = null;
   const modelCardCache = new Map(); // model_id -> HTMLElement (Keyed DOM cache)
+  const drawerGroupHeaderCache = new Map(); // group_id -> HTMLElement
 
   let reqSeq = 1;
 
@@ -456,6 +478,13 @@ export function initStudioModules(ctx) {
     }
   }
 
+  function setHardwareInfo(info) {
+    if (!info) return;
+    hardwareInfo = info;
+    if (info.disk_free_gb != null) diskFreeGb = Number(info.disk_free_gb);
+    renderModelsView();
+  }
+
   // ==================== CATALOG SYNC & BADGE ====================
   function updateModelsBadge() {
     const installedCount = catalog.filter((m) => m.installed).length;
@@ -463,7 +492,7 @@ export function initStudioModules(ctx) {
     const badge = $("modelsReadyBadge");
     if (badge) badge.textContent = `${installedCount}/${totalCount}`;
     const drawerBadge = $("drawerCountBadge");
-    if (drawerBadge) drawerBadge.textContent = `${installedCount}/${totalCount} 就绪`;
+    if (drawerBadge) drawerBadge.textContent = `${installedCount}/${totalCount} 已安装`;
   }
 
   function syncCatalog(list) {
@@ -507,6 +536,10 @@ export function initStudioModules(ctx) {
   async function startModelDownload(modelId, mirrorModeOverride = null) {
     const meta = findModel(modelId);
     const vis = getModelVisual(modelId);
+    if (meta?.installed) {
+      showToast(`「${meta.name || vis.title}」已在本机安装，无需重复下载`);
+      return;
+    }
     const mode = mirrorModeOverride || (getLocale() === "zh-CN" ? mirrorMode : "official");
 
     activeDownload = {
@@ -947,6 +980,10 @@ export function initStudioModules(ctx) {
         <span class="s4-mc-status"></span>
       </div>
       <div class="s4-mc-desc"></div>
+      <div class="s4-mc-tags">
+        <span class="s4-fit-pill"></span>
+        <span class="s4-cat-pill"></span>
+      </div>
       <div class="s4-mc-dl" hidden>
         <div class="s4-mc-dl-track"><div class="s4-mc-dl-fill active-sheen" style="width:0%"></div></div>
         <div class="s4-mc-dl-meta mono-val"></div>
@@ -960,6 +997,8 @@ export function initStudioModules(ctx) {
     card._specEl = card.querySelector(".s4-mc-spec");
     card._statusEl = card.querySelector(".s4-mc-status");
     card._descEl = card.querySelector(".s4-mc-desc");
+    card._fitEl = card.querySelector(".s4-fit-pill");
+    card._catEl = card.querySelector(".s4-cat-pill");
     card._dlWrap = card.querySelector(".s4-mc-dl");
     card._dlFill = card.querySelector(".s4-mc-dl-fill");
     card._dlMeta = card.querySelector(".s4-mc-dl-meta");
@@ -993,25 +1032,40 @@ export function initStudioModules(ctx) {
     const descText = vis.tagline || m.description;
     if (card._descEl.textContent !== descText) card._descEl.textContent = descText;
 
-    let statusText = "未下载";
-    let statusClass = "s4-mc-status";
+    const fit = evaluateModelHardwareFit(m, hardwareInfo);
+    if (card._fitEl) {
+      const fitCls = `s4-fit-pill is-fit-${fit.level}`;
+      if (card._fitEl.textContent !== fit.label) card._fitEl.textContent = fit.label;
+      if (card._fitEl.className !== fitCls) card._fitEl.className = fitCls;
+    }
+    if (card._catEl) {
+      const grpTxt = m.group_label || vis.groupLabel || "";
+      if (card._catEl.textContent !== grpTxt) card._catEl.textContent = grpTxt;
+    }
+
+    let statusText = "未安装";
+    let statusClass = "s4-mc-status uninstalled";
     if (isDownloadingThis) {
-      statusText = `下载中 ${activeDownload.percent || 0}%`;
+      statusText = `安装中 ${activeDownload.percent || 0}%`;
       statusClass = "s4-mc-status downloading";
     } else if (isActiveModel) {
       statusText = "● 当前常驻";
       statusClass = "s4-mc-status active-resident";
     } else if (m.installed) {
-      statusText = "已就绪";
+      statusText = "✓ 已安装";
       statusClass = "s4-mc-status installed";
     } else if (hasPartial) {
-      statusText = `已下 ${m.disk_gb} GB`;
+      statusText = `续传 · ${m.disk_gb} GB`;
       statusClass = "s4-mc-status partial";
     }
     if (card._statusEl.textContent !== statusText) card._statusEl.textContent = statusText;
     if (card._statusEl.className !== statusClass) card._statusEl.className = statusClass;
 
-    const srcText = mirrorMode === "official" ? "HuggingFace 官方源" : vis.mirrorShort || m.source_label;
+    const srcText = m.installed
+      ? "本机已安装 · 无需重装"
+      : mirrorMode === "official"
+      ? "HuggingFace 官方源"
+      : vis.mirrorShort || m.source_label;
     if (card._sourceEl.textContent !== srcText) card._sourceEl.textContent = srcText;
 
     card._dlWrap.hidden = !isDownloadingThis;
@@ -1080,18 +1134,58 @@ export function initStudioModules(ctx) {
     $("activeDlFill").style.width = `${Math.max(2, Math.min(100, activeDownload.percent || 0))}%`;
   }
 
+  function renderDrawerCategoryTabs() {
+    const bar = $("drawerCategoryTabs");
+    if (!bar) return;
+    const installedCnt = catalog.filter((m) => m.installed).length;
+    const uninstalledCnt = catalog.length - installedCnt;
+    const groupCounts = { all: catalog.length, installed: installedCnt, uninstalled: uninstalledCnt };
+    for (const m of catalog) {
+      const grp = m.group || getModelVisual(m.id).group || "photoreal";
+      groupCounts[grp] = (groupCounts[grp] || 0) + 1;
+    }
+    const tabs = [
+      { id: "all", label: "全部" },
+      { id: "installed", label: "已安装" },
+      { id: "uninstalled", label: "未安装" },
+      ...MODEL_GROUPS.filter((g) => g.id !== "all"),
+    ];
+    bar.innerHTML = tabs
+      .map((t) => {
+        const isAct = drawerCategory === t.id;
+        return `<button type="button" class="s4-cat-tab ${isAct ? "is-active" : ""}" data-drawer-cat="${escapeHtml(
+          t.id
+        )}" aria-pressed="${isAct ? "true" : "false"}">${escapeHtml(t.label)} <span class="mono-val">${
+          groupCounts[t.id] || 0
+        }</span></button>`;
+      })
+      .join("");
+  }
+
+  function getOrCreateDrawerGroupHeader(groupId, titleText) {
+    let el = drawerGroupHeaderCache.get(groupId);
+    if (!el) {
+      el = document.createElement("div");
+      el.className = "s4-group-title";
+      drawerGroupHeaderCache.set(groupId, el);
+    }
+    if (el.textContent !== titleText) el.textContent = titleText;
+    return el;
+  }
+
   function renderModelsView() {
     renderActiveDownloadBar();
     syncMlxStatusPill();
     updateModelsBadge();
+    renderDrawerCategoryTabs();
 
-    const imgGrid = $("imageModelsGrid");
-    const vidGrid = $("videoModelsGrid");
-    if (!imgGrid || !vidGrid) return;
+    const listEl = $("s4CategorizedList");
+    if (!listEl) return;
 
     const totalUsedGb = catalog.reduce((acc, m) => acc + (Number(m.disk_gb) || 0), 0);
     const ssdLabel = $("drawerSsdLabel");
     const ssdFill = $("drawerSsdFill");
+    const hwRow = $("drawerHwRow");
     if (ssdLabel) {
       if (diskFreeGb != null) {
         ssdLabel.textContent = `SSD 已用 ${totalUsedGb.toFixed(1)} GB · 剩余 ${diskFreeGb} GB`;
@@ -1099,15 +1193,49 @@ export function initStudioModules(ctx) {
         ssdLabel.textContent = `内置 SSD 已占用 ${totalUsedGb.toFixed(1)} GB`;
       }
     }
+    if (hwRow && hardwareInfo) {
+      const chip = hardwareInfo.chip_name || "Apple Silicon";
+      const mem = hardwareInfo.memory_gb || 32;
+      const vram = hardwareInfo.usable_vram_gb || Math.round(mem * 0.72 * 10) / 10;
+      const gpuPart = hardwareInfo.gpu_cores ? ` · ${hardwareInfo.gpu_cores} 核 GPU` : "";
+      hwRow.textContent = `${chip}${gpuPart} · ${mem} GB 内存（安全池 ~${vram} GB）`;
+    }
     if (ssdFill) {
       const denom = diskFreeGb != null ? Math.max(1, totalUsedGb + diskFreeGb) : 120;
       const pct = Math.max(4, Math.min(100, Math.round((totalUsedGb / denom) * 100)));
       ssdFill.style.width = `${pct}%`;
     }
 
-    const syncGrid = (grid, list) => {
-      const desired = [];
-      for (const m of list) {
+    // Build Keyed DOM list (strict zero innerHTML rebuild on model cards)
+    const desired = [];
+    const filterList = catalog.filter((m) => {
+      if (drawerCategory === "all") return true;
+      if (drawerCategory === "installed") return Boolean(m.installed);
+      if (drawerCategory === "uninstalled") return !m.installed;
+      const grp = m.group || getModelVisual(m.id).group || "photoreal";
+      return grp === drawerCategory;
+    });
+
+    if (drawerCategory === "all") {
+      for (const g of MODEL_GROUPS.filter((x) => x.id !== "all")) {
+        const items = filterList.filter(
+          (m) => (m.group || getModelVisual(m.id).group || "photoreal") === g.id
+        );
+        if (!items.length) continue;
+        const readyInGrp = items.filter((m) => m.installed).length;
+        desired.push(getOrCreateDrawerGroupHeader(g.id, `${g.label} · ${readyInGrp}/${items.length}`));
+        for (const m of items) {
+          let card = modelCardCache.get(m.id);
+          if (!card) {
+            card = createModelCardEl(m.id);
+            modelCardCache.set(m.id, card);
+          }
+          patchModelCardEl(card, m);
+          desired.push(card);
+        }
+      }
+    } else {
+      for (const m of filterList) {
         let card = modelCardCache.get(m.id);
         if (!card) {
           card = createModelCardEl(m.id);
@@ -1116,25 +1244,17 @@ export function initStudioModules(ctx) {
         patchModelCardEl(card, m);
         desired.push(card);
       }
-      const desiredSet = new Set(desired);
-      for (const ch of Array.from(grid.children)) {
-        if (!desiredSet.has(ch)) ch.remove();
-      }
-      for (let i = 0; i < desired.length; i++) {
-        const target = desired[i];
-        const cur = grid.children[i];
-        if (cur !== target) grid.insertBefore(target, cur || null);
-      }
-    };
+    }
 
-    syncGrid(
-      imgGrid,
-      catalog.filter((m) => m.category === "image")
-    );
-    syncGrid(
-      vidGrid,
-      catalog.filter((m) => m.category === "video")
-    );
+    const desiredSet = new Set(desired);
+    for (const ch of Array.from(listEl.children)) {
+      if (!desiredSet.has(ch)) ch.remove();
+    }
+    for (let i = 0; i < desired.length; i++) {
+      const target = desired[i];
+      const cur = listEl.children[i];
+      if (cur !== target) listEl.insertBefore(target, cur || null);
+    }
   }
 
   // ==================== WIRE DOM EVENTS ====================
@@ -1172,7 +1292,15 @@ export function initStudioModules(ctx) {
 
     $("reopenOnboardingBtn")?.addEventListener("click", () => {
       closeModelDrawer();
-      if (onReopenOnboarding) onReopenOnboarding();
+      if (onOpenAddModel) onOpenAddModel();
+      else if (onReopenOnboarding) onReopenOnboarding();
+    });
+
+    $("drawerCategoryTabs")?.addEventListener("click", (e) => {
+      const tab = e.target.closest("[data-drawer-cat]");
+      if (!tab) return;
+      drawerCategory = tab.dataset.drawerCat || "all";
+      renderModelsView();
     });
 
     // Arena unified composer controls & popovers（预设词已收敛至 Slash Command 面板）
@@ -1188,6 +1316,12 @@ export function initStudioModules(ctx) {
 
     $("arenaModelsPopover")?.addEventListener("click", (e) => {
       e.stopPropagation();
+      if (e.target.closest("[data-add-model]")) {
+        if (onClosePopovers) onClosePopovers();
+        if (onOpenAddModel) onOpenAddModel();
+        else if (onReopenOnboarding) onReopenOnboarding();
+        return;
+      }
       if (e.target.closest("[data-open-models]")) {
         if (onClosePopovers) onClosePopovers();
         openModelDrawer();
@@ -1200,8 +1334,9 @@ export function initStudioModules(ctx) {
       const meta = findModel(mid);
       if (!installed) {
         if (onClosePopovers) onClosePopovers();
-        openModelDrawer();
-        showToast(`「${meta?.name || mid}」尚未下载，请在此点击一键部署`);
+        if (onOpenAddModel) onOpenAddModel(mid);
+        else openModelDrawer();
+        showToast(`「${meta?.name || mid}」尚未下载，请在此点击一键安装`);
         return;
       }
       if (arenaRunning) return;
@@ -1499,6 +1634,7 @@ export function initStudioModules(ctx) {
     refreshCatalog,
     renderModelsView,
     setDiskFreeGb,
+    setHardwareInfo,
     setEngineStatus,
     pulseMlxRelay,
     setMirrorMode,

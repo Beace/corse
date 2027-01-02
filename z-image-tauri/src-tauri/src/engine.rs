@@ -206,8 +206,13 @@ pub struct AppInfo {
     pub engine_ready: bool,
     pub mlx_env_ready: bool,
     pub chip_name: String,
+    pub cpu_cores: u32,
+    pub gpu_cores: u32,
     pub memory_gb: u64,
+    pub usable_vram_gb: f64,
+    pub hardware_tier: String,
     pub disk_free_gb: f64,
+    pub disk_total_gb: f64,
     pub device: String,
     pub sessions: Vec<ChatSession>,
     pub videos: Vec<VideoItem>,
@@ -230,6 +235,39 @@ fn detect_chip_name() -> String {
     "Apple Silicon".to_string()
 }
 
+fn detect_cpu_cores() -> u32 {
+    if let Ok(out) = Command::new("sysctl").args(["-n", "hw.physicalcpu"]).output() {
+        if out.status.success() {
+            if let Ok(n) = String::from_utf8_lossy(&out.stdout).trim().parse::<u32>() {
+                if n > 0 {
+                    return n;
+                }
+            }
+        }
+    }
+    8
+}
+
+fn detect_gpu_cores() -> u32 {
+    if let Ok(out) = Command::new("ioreg").args(["-rc", "AGXAccelerator"]).output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if line.contains("\"gpu-core-count\"") {
+                    if let Some((_, rhs)) = line.split_once('=') {
+                        if let Ok(n) = rhs.trim().parse::<u32>() {
+                            if n > 0 {
+                                return n;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
 fn detect_memory_gb() -> u64 {
     if let Ok(out) = Command::new("sysctl").args(["-n", "hw.memsize"]).output() {
         if out.status.success() {
@@ -241,20 +279,47 @@ fn detect_memory_gb() -> u64 {
     32
 }
 
-fn detect_disk_free_gb(path: &Path) -> f64 {
+fn compute_usable_vram_gb(memory_gb: u64) -> f64 {
+    let raw = if memory_gb <= 8 {
+        (memory_gb as f64) * 0.68
+    } else if memory_gb <= 16 {
+        (memory_gb as f64) * 0.72
+    } else {
+        (memory_gb as f64) * 0.72
+    };
+    (raw * 10.0).round() / 10.0
+}
+
+fn classify_hardware_tier(memory_gb: u64) -> &'static str {
+    if memory_gb >= 64 {
+        "studio_64gb"
+    } else if memory_gb >= 32 {
+        "pro_32gb"
+    } else if memory_gb >= 24 {
+        "balanced_24gb"
+    } else if memory_gb >= 16 {
+        "compact_16gb"
+    } else {
+        "entry_8gb"
+    }
+}
+
+fn detect_disk_stats_gb(path: &Path) -> (f64, f64) {
     use std::ffi::CString;
     let Ok(cpath) = CString::new(path.to_string_lossy().as_bytes()) else {
-        return 0.0;
+        return (0.0, 0.0);
     };
     unsafe {
         let mut stat: libc::statvfs = std::mem::zeroed();
         if libc::statvfs(cpath.as_ptr(), &mut stat) == 0 {
             let free_bytes = (stat.f_bavail as u128) * (stat.f_frsize as u128);
-            let gb = (free_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
-            return (gb * 10.0).round() / 10.0;
+            let total_bytes = (stat.f_blocks as u128) * (stat.f_frsize as u128);
+            let free_gb = ((free_bytes as f64) / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0;
+            let total_gb = ((total_bytes as f64) / (1024.0 * 1024.0 * 1024.0) * 10.0).round() / 10.0;
+            return (free_gb, total_gb);
         }
     }
-    0.0
+    (0.0, 0.0)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1465,6 +1530,8 @@ impl MlxEngine {
             .map(|s| s.clone())
             .unwrap_or_default();
         let data_dir_str = self.data_dir.to_string_lossy().to_string();
+        let mem_gb = detect_memory_gb();
+        let (disk_free_gb, disk_total_gb) = detect_disk_stats_gb(&self.models_dir);
         AppInfo {
             root_dir: data_dir_str.clone(),
             data_dir: data_dir_str,
@@ -1476,8 +1543,13 @@ impl MlxEngine {
             engine_ready: self.is_ready.load(Ordering::SeqCst),
             mlx_env_ready,
             chip_name: detect_chip_name(),
-            memory_gb: detect_memory_gb(),
-            disk_free_gb: detect_disk_free_gb(&self.models_dir),
+            cpu_cores: detect_cpu_cores(),
+            gpu_cores: detect_gpu_cores(),
+            memory_gb: mem_gb,
+            usable_vram_gb: compute_usable_vram_gb(mem_gb),
+            hardware_tier: classify_hardware_tier(mem_gb).to_string(),
+            disk_free_gb,
+            disk_total_gb,
             device,
             sessions: self.sessions_store.load_or_migrate(),
             videos: self.list_videos(),

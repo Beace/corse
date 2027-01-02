@@ -454,7 +454,7 @@ def ensure_extra_model(model_id: str, use_fp16: bool, req_id: str):
             "type": "status",
             "req_id": req_id,
             "phase": "loading_model",
-            "message": f"正在加载 {meta['name']} 到 Apple M1 Max 统一内存...",
+            "message": f"正在加载 {meta['name']} 到 Apple Silicon 统一内存...",
         }
     )
     compute_dtype = mx.float16 if eff_fp16 else None
@@ -465,10 +465,42 @@ def ensure_extra_model(model_id: str, use_fp16: bool, req_id: str):
         model = Flux3Klein(model_config=mc, quantize=None, model_path=path_str, compute_precision=compute_dtype)
     elif model_id == "qwen-image-2.1-turbo":
         model = QwenImage21(model_config=mc, quantize=None, model_path=path_str, compute_precision=compute_dtype)
-    elif model_id == "flux2-klein-4b":
+    elif model_id in ("flux2-klein-4b", "flux2-klein-9b"):
         model = Flux2Klein(model_config=mc, quantize=None, model_path=path_str, compute_precision=compute_dtype)
     elif model_id == "krea-2":
         model = Krea2(model_config=mc, quantize=None, model_path=path_str)
+    elif model_id == "iris-3b-turbo":
+        from mflux.models.iris.variants.txt2img.iris import Iris
+
+        model = Iris(model_config=mc, quantize=None, model_path=path_str)
+    elif model_id == "ideogram-4.6-dev":
+        from mflux.models.ideogram4_6.variants.txt2img.ideogram4_6 import Ideogram46
+
+        model = Ideogram46(model_config=mc, quantize=None, model_path=path_str)
+    elif model_id == "ming-image-design":
+        from mflux.models.ming_image.variants.ming_image import MingImage
+
+        model = MingImage(model_config=mc, quantize=None, model_path=path_str)
+    elif model_id == "ernie-image-turbo":
+        from mflux.models.ernie_image.variants.txt2img.ernie_image import ErnieImage
+
+        model = ErnieImage(model_config=mc, quantize=None, model_path=path_str)
+    elif model_id == "moss-image-sft":
+        from mflux.models.moss_image.variants.txt2img.moss_image import MOSSImage
+
+        model = MOSSImage(model_config=mc, quantize=None, model_path=path_str)
+    elif model_id in ("anima-turbo", "anima-aesthetic"):
+        from mflux.models.anima.variants.txt2img.anima import Anima
+
+        model = Anima(model_config=mc, quantize=None, model_path=path_str, compute_precision=compute_dtype)
+    elif model_id == "flux1-kontext-dev":
+        from mflux.models.flux.variants.kontext.flux_kontext import Flux1Kontext
+
+        model = Flux1Kontext(model_config=mc, quantize=None, model_path=path_str)
+    elif model_id == "fibo-2.0-edit-turbo":
+        from mflux.models.fibo2.variants.edit.fibo2_edit import Fibo2Edit
+
+        model = Fibo2Edit(model_config=mc, quantize=None, model_path=path_str)
     else:
         raise ValueError(f"未实现的模型加载器: {model_id}")
 
@@ -712,8 +744,18 @@ _TOKENIZER_META_BY_MODEL = {
     "z-image-turbo-q8": ("tokenizer.qwen3", "Qwen3-4B"),
     "qwen-image-2.1-turbo": ("tokenizer.qwen3_vl", "Qwen3-VL"),
     "flux2-klein-4b": ("tokenizer.qwen3", "Qwen3"),
+    "flux2-klein-9b": ("tokenizer.qwen3", "Qwen3"),
     "flux3-image-klein": ("tokenizer.qwen3_vl", "Qwen3-VL"),
     "krea-2": ("tokenizer.qwen3_vl", "Qwen3-VL"),
+    "anima-turbo": ("tokenizer.qwen3", "Qwen3"),
+    "anima-aesthetic": ("tokenizer.qwen3", "Qwen3"),
+    "fibo-2.0-edit-turbo": ("tokenizer.qwen3_vl", "Qwen3-VL"),
+    "ming-image-design": ("tokenizer.qwen", "Qwen-VL"),
+    "moss-image-sft": ("tokenizer.qwen", "Qwen"),
+    "ernie-image-turbo": ("tokenizer.ernie", "ERNIE"),
+    "ideogram-4.6-dev": ("tokenizer.ideogram", "Ideogram"),
+    "iris-3b-turbo": ("tokenizer.iris", "Iris"),
+    "flux1-kontext-dev": ("tokenizer.t5", "T5 / CLIP"),
 }
 
 
@@ -1696,11 +1738,23 @@ _EXTRA_FILE_PREFIX = {
     "flux3-image-klein": "flux3",
     "qwen-image-2.1-turbo": "qwen21",
     "flux2-klein-4b": "flux2",
+    "flux2-klein-9b": "flux2_9b",
     "krea-2": "krea2",
+    "iris-3b-turbo": "iris3b",
+    "ideogram-4.6-dev": "ideogram46",
+    "ming-image-design": "ming",
+    "ernie-image-turbo": "ernie",
+    "moss-image-sft": "moss",
+    "anima-turbo": "anima",
+    "anima-aesthetic": "anima_aes",
+    "flux1-kontext-dev": "kontext",
+    "fibo-2.0-edit-turbo": "fibo2edit",
 }
 
 
 def _generic_vae_preview(model, latent_creator, latents: mx.array, config: Config, prompt: str, seed: int) -> str | None:
+    if latent_creator is None:
+        return None
     try:
         unpacked = latent_creator.unpack_latents(latents=latents, height=config.height, width=config.width)
         vae = getattr(model, "vae", None)
@@ -1975,6 +2029,7 @@ def handle_extra_model_generate(cmd: dict, emit_done: bool = True) -> dict | Non
             "flux3-image-klein": Flux3LatentCreator,
             "qwen-image-2.1-turbo": Qwen21LatentCreator,
             "flux2-klein-4b": Flux2LatentCreator,
+            "flux2-klein-9b": Flux2LatentCreator,
             "krea-2": Krea2LatentCreator,
         }
         cb = _MultiModelTraceCallback(
@@ -1983,25 +2038,39 @@ def handle_extra_model_generate(cmd: dict, emit_done: bool = True) -> dict | Non
             model_id,
             meta["name"],
             model,
-            lc_map[model_id],
+            lc_map.get(model_id),
             preview_mode,
             open_spans,
             t_gen0,
             token_count=tok_num_valid,
             max_tokens=tok_max_len,
         )
-        model.callbacks.before_loop.clear()
-        model.callbacks.in_loop.clear()
-        model.callbacks.after_loop.clear()
-        model.callbacks.interrupt.clear()
-        model.callbacks.register(cb)
+        if hasattr(model, "callbacks"):
+            model.callbacks.before_loop.clear()
+            model.callbacks.in_loop.clear()
+            model.callbacks.after_loop.clear()
+            model.callbacks.interrupt.clear()
+            model.callbacks.register(cb)
 
         kwargs = {"seed": actual_seed, "prompt": effective_prompt, "num_inference_steps": steps, "height": height, "width": width}
-        if model_id in ("flux2-klein-4b", "qwen-image-2.1-turbo", "krea-2"):
+        if model_id in ("flux2-klein-4b", "flux2-klein-9b", "qwen-image-2.1-turbo", "krea-2", "ernie-image-turbo"):
             kwargs["guidance"] = 1.0
             if ref_image and Path(ref_image).is_file():
                 kwargs["image_path"] = ref_image
                 kwargs["image_strength"] = ref_strength
+        elif model_id == "ming-image-design":
+            kwargs["guidance"] = 1.0
+        elif model_id == "moss-image-sft":
+            kwargs["guidance"] = 3.0
+        elif model_id == "flux1-kontext-dev":
+            kwargs["guidance"] = 4.0
+            if ref_image and Path(ref_image).is_file():
+                kwargs["image_path"] = ref_image
+                kwargs["image_strength"] = ref_strength
+        elif model_id == "fibo-2.0-edit-turbo":
+            if not (ref_image and Path(ref_image).is_file()):
+                raise RuntimeError("FIBO 2.0 Edit Turbo 为指令改图模型，请先挂载一张参考图片（点击输入框左下角 + 或在任意成图上点「引用修改」）再发送修改指令。")
+            kwargs["image_paths"] = [ref_image]
 
         result = model.generate_image(**kwargs)
         if "vae_decode" in open_spans:
@@ -2047,7 +2116,7 @@ def handle_extra_model_generate(cmd: dict, emit_done: bool = True) -> dict | Non
             "height": height,
             "steps": cb.total_steps,
             "seed": actual_seed,
-            "quantize": 6 if model_id == "flux3-image-klein" else 4,
+            "quantize": int(meta.get("quantize") or 4),
             "elapsed_sec": gen_sec,
             "total_ms": total_ms,
             "load_sec": load_sec,

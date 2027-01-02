@@ -466,7 +466,7 @@
                             <span>采样步数</span>
                             <span id="stepsValLabel" class="mono-val">9 步</span>
                           </div>
-                          <input id="stepsSlider" type="range" min="4" max="16" step="1" value="9" />
+                          <input id="stepsSlider" type="range" min="4" max="32" step="1" value="9" />
                         </div>
                         <div class="tune-field">
                           <div class="tune-head">
@@ -714,7 +714,7 @@
           <div class="s4-drawer-head">
             <div class="s4-head-left">
               <h2 class="s4-drawer-title">本地模型库</h2>
-              <span id="drawerCountBadge" class="s4-count-badge mono-val">0/7 就绪</span>
+              <span id="drawerCountBadge" class="s4-count-badge mono-val">0/17 已安装</span>
             </div>
             <div class="s4-head-actions">
               <button id="modelsRefreshBtn" type="button" class="btn-xs" title="重新扫描内置 SSD 模型目录">刷新</button>
@@ -732,10 +732,14 @@
                 <span id="drawerMirrorLabel">国内高速源</span>
               </button>
             </div>
+            <div id="drawerHwRow" class="s4-hw-summary mono-val">Apple Silicon · 探测本机显存中...</div>
             <div class="s4-ssd-track">
               <div id="drawerSsdFill" class="s4-ssd-fill" style="width:6%"></div>
             </div>
           </div>
+
+          <!-- S4 模型分类筛选条（默认展示全部） -->
+          <div id="drawerCategoryTabs" class="s4-cat-tabs" role="tablist" aria-label="模型分类筛选"></div>
 
           <div id="activeDownloadBar" class="s4-active-dl" hidden>
             <div class="s4-active-dl-top">
@@ -751,11 +755,7 @@
           <div class="s4-drawer-body-wrap">
             <div id="drawerScrollEdge" class="scroll-edge-top" aria-hidden="true"></div>
             <div id="s4DrawerBody" class="s4-drawer-body">
-              <div class="s4-group-title">图像生成模型 · MLX 原生</div>
-              <div id="imageModelsGrid" class="s4-models-list"></div>
-
-              <div class="s4-group-title">音画同步视频模型 · LTX-2.3</div>
-              <div id="videoModelsGrid" class="s4-models-list"></div>
+              <div id="s4CategorizedList" class="s4-categorized-list"></div>
             </div>
           </div>
 
@@ -764,19 +764,19 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
               <span>打开模型目录</span>
             </button>
-            <button id="reopenOnboardingBtn" type="button" class="btn-subtle">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-              <span>首次部署向导</span>
+            <button id="reopenOnboardingBtn" type="button" class="btn-subtle s4-add-model-btn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+              <span>安装新模型</span>
             </button>
           </div>
         </aside>
 
-        <!-- 首次启动紧凑 Welcome 引导覆层（0 模型时以 780×580 居中弹出，完成后平滑展开至 1460×920 工作台） -->
-        <section id="onboardingOverlay" class="onboarding-overlay" aria-label="首次启动一键部署引导" aria-hidden="true">
+        <!-- 首次启动 & 新增模型统一安装引导覆层（首次进来展示全部分类模型 + 真实硬件算力智能推荐） -->
+        <section id="onboardingOverlay" class="onboarding-overlay" aria-label="模型发现与一键部署引导" aria-hidden="true">
           <div class="onb-scroll">
-            <!-- Step 1：Cursor 风格极简欢迎页 · 一行硬件摘要 + 3 选 1 起步模型 + 默认 HuggingFace -->
+            <!-- Step 1：设备资源诊断 + 全量分类模型库 + 一键安装 -->
             <div id="onboardStep1" class="onb-step onb-welcome-step is-active">
-              <div class="onb-welcome-hero">
+              <div class="onb-hub-hero">
                 <div class="onb-emblem" aria-hidden="true">
                   <svg viewBox="0 0 44 44" fill="none">
                     <rect x="1.5" y="1.5" width="41" height="41" rx="11" fill="#18191E" stroke="#2D2F3A" stroke-width="1.5"/>
@@ -784,37 +784,57 @@
                     <path d="M23.2 30.5L30.1 20.8H33.8L26.9 30.5H23.2Z" fill="#E5483F" opacity="0.72"/>
                   </svg>
                 </div>
-                <h1 class="onb-welcome-title">欢迎使用 Corse</h1>
-                <p class="onb-welcome-sub">把顶级开源 AI 模型装进你的 Mac · 100% 本地 Apple Silicon 离线创作</p>
+                <div class="onb-hub-hero-copy">
+                  <h1 id="onbHeroTitle" class="onb-welcome-title">欢迎使用 Corse</h1>
+                  <p id="onbHeroSub" class="onb-welcome-sub">把顶级开源 AI 模型装进你的 Mac · 100% 本地 Apple Silicon 离线创作</p>
+                </div>
               </div>
 
-              <!-- 浓缩为一行安心硬件自检状态条 -->
-              <div class="onb-hw-pill mono-val" id="onbHwPill">
-                <span class="onb-hw-dot ready" aria-hidden="true"></span>
-                <span id="onbChipVal">Apple Silicon · 32 GB</span>
-                <span class="onb-hw-sep" aria-hidden="true">·</span>
-                <span id="onbDiskVal" title="内置 SSD 模型目录">SSD 检测中...</span>
-                <span class="onb-hw-sep" aria-hidden="true">·</span>
-                <span id="onbEnvVal">Python / MLX 自动配置</span>
+              <!-- 真实系统设备资源探测与本机算力推荐横幅 -->
+              <div class="onb-hw-card" id="onbHwCard">
+                <div class="onb-hw-card-left">
+                  <span class="onb-hw-dot ready" aria-hidden="true"></span>
+                  <div class="onb-hw-card-copy">
+                    <div id="onbChipVal" class="onb-hw-specs mono-val">正在探测本机 Apple Silicon 硬件配置...</div>
+                    <div class="onb-hw-advice-row">
+                      <span id="onbHwTierTag" class="onb-hw-tier-tag">算力探测中</span>
+                      <span id="onbHwAdvice" class="onb-hw-advice">系统将根据你的芯片、统一内存与 SSD 剩余空间自动推荐最适合本机运行的模型。</span>
+                    </div>
+                  </div>
+                </div>
+                <div class="onb-hw-card-right mono-val">
+                  <span id="onbEnvVal" class="onb-hw-badge">Python / MLX 自动配置</span>
+                  <span id="onbInstalledPill" class="onb-hw-badge is-ready">✓ 已安装 0</span>
+                  <span id="onbUninstalledPill" class="onb-hw-badge">未安装 17</span>
+                  <span id="onbDiskVal" hidden></span>
+                </div>
               </div>
 
-              <!-- 3 选 1 精简起步模型卡片（默认选中 Z-Image-Turbo 4-bit） -->
+              <!-- 6 维模型分类筛选条 + 本机推荐/已装未装快捷过滤 -->
+              <div class="onb-filter-bar">
+                <div id="onbCategoryTabs" class="onb-cat-tabs" role="tablist" aria-label="模型分类"></div>
+                <div class="onb-filter-toggles">
+                  <button id="onbRecOnlyBtn" type="button" class="onb-filter-chip" aria-pressed="false">✦ 仅看本机推荐</button>
+                  <button id="onbUninstalledOnlyBtn" type="button" class="onb-filter-chip" aria-pressed="false" hidden>未安装</button>
+                  <button id="onbInstalledOnlyBtn" type="button" class="onb-filter-chip is-installed-chip" aria-pressed="false" hidden>✓ 已安装</button>
+                </div>
+              </div>
+
+              <!-- 全量分类模型网格（首次进来默认展示全部） -->
               <div id="onbFeaturedGrid" class="onb-cards-grid"></div>
 
-              <p class="onb-more-note">其余 4 款模型（含 Qwen-Image-2.1、Krea 2、LTX-2.3 音画视频）进入工作台后可随时在模型库一键扩展</p>
-
-              <!-- 单一主焦点 CTA + 默认 HuggingFace 柔和引导（不做强迫式源下拉框） -->
-              <div class="onb-cta-stack">
-                <button id="onbStartDeployBtn" type="button" class="onb-cta-btn">
-                  <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-                  <span id="onbStartDeployText">一键安装并开始创作 (5.5 GB)</span>
-                </button>
+              <!-- 底部固定焦点 CTA 与源切换柔和引导 -->
+              <div class="onb-bottom-bar">
                 <div class="onb-source-guide">
                   <span id="onbSourceHint" class="onb-zh-mirror-only">默认从 HuggingFace 社区获取 · 网络较慢？</span>
                   <button id="onbMirrorBtn" type="button" class="onb-inline-link onb-zh-mirror-only">切换国内加速镜像</button>
                   <span class="onb-guide-sep onb-zh-mirror-only" aria-hidden="true">·</span>
                   <button id="onbOpenModelsDirBtn" type="button" class="onb-inline-link">关联已有目录</button>
                 </div>
+                <button id="onbStartDeployBtn" type="button" class="onb-cta-btn">
+                  <svg viewBox="0 0 24 24" fill="currentColor"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                  <span id="onbStartDeployText">一键安装并开始创作 (5.5 GB)</span>
+                </button>
               </div>
             </div>
 
