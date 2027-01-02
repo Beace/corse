@@ -24,7 +24,7 @@ export function initAutoUpdater({ invoke, listen, showToast, isBusy, onOpenPopov
   const pop = document.getElementById("updatePopover");
   if (!btn || !pop) return { close: () => {}, checkNow: () => {} };
 
-  let currentVersion = "1.0.0";
+  let currentVersion = "1.1.0";
   let status = "idle"; // "idle" | "checking" | "available" | "up_to_date" | "downloading" | "installing" | "error" | "dev"
   let pendingUpdate = null;
   let errorDetail = "";
