@@ -69,7 +69,13 @@ jobs:
           releaseBody: |
             ## Corse ${{ steps.meta.outputs.tag }} (macOS Apple Silicon)
 
-            ### What's New in v1.2.0
+            ### What's Fixed in v1.2.1 (Hotfix)
+            - **Fixed Images & Videos Failing to Load from `~/.corse/outputs/` on macOS**:
+              - Tauri v2's `assetProtocol` defaults to `requireLiteralLeadingDot: true` on Unix/macOS, causing `"**"` to return HTTP 403 for any path inside dot-directories like `~/.corse/outputs/` and `.corse-dev/outputs/` even though all local files and `sessions.json` were intact.
+              - Configured `assetProtocol.scope` with `requireLiteralLeadingDot: false` + explicit `$HOME/.corse/**` allowlist, and registered runtime `app.asset_protocol_scope().allow_directory(...)` for `data_dir`, `outputs_dir`, and `videos_dir` on startup.
+              - All existing images, thumbnails, and LTX-2.3 videos in `~/.corse/outputs/` immediately reappear after updating.
+
+            ### Included from v1.2.0
             - **17 Categorized Native Apple Silicon MLX Models (1-Click Install & Run)**:
               - Expanded the built-in catalog from 7 to **17 verified MLX models** across 5 clear categories: **Photoreal & General** (`Z-Image-Turbo 4-bit/8-bit`, `FLUX.3 Image Klein`, `FLUX.2 Klein 4B/9B`, `Krea 2 Turbo`, `Iris 3B Turbo`), **CJK & Design** (`Qwen-Image-2.1`, `Ideogram 4.6 Dev`, `Ming-Image Design`, `ERNIE-Image Turbo`, `MOSS-Image SFT`), **Anime & 2D** (`Anima Turbo`, `Anima Aesthetic`), **Instruction Edit** (`FLUX.1 Kontext Dev`, `FIBO 2.0 Edit Turbo`), and **Audio-Video** (`LTX-2.3 Distilled`).
               - Supports official HuggingFace and optional ModelScope / HF-Mirror fast downloads with resumable checkpoints and hot-switching inside Corse.

@@ -637,6 +637,14 @@ pub fn run() {
         .setup(|app| {
             let engine = Arc::new(MlxEngine::new(app.handle().clone()));
             let has_models = engine.has_any_installed_model();
+
+            // 显式放行 ~/.corse、.corse-dev 与 outputs/videos 到 Tauri asset:// 协议白名单
+            // （macOS Unix 下 Tauri 默认 requireLiteralLeadingDot=true 会拦截以 `.` 开头的目录）
+            let asset_scope = app.asset_protocol_scope();
+            let _ = asset_scope.allow_directory(&engine.data_dir, true);
+            let _ = asset_scope.allow_directory(&engine.outputs_dir, true);
+            let _ = asset_scope.allow_directory(&engine.videos_dir, true);
+
             app.manage(AppState {
                 engine,
                 allow_exit: AtomicBool::new(false),
@@ -648,14 +656,14 @@ pub fn run() {
             let menu = build_app_menu(app.handle(), "zh-CN")?;
             app.set_menu(menu)?;
 
-            // 首启 0 模型以紧凑 780×580 Welcome 居中显示；已有模型直接 1460×920 展开工作台（零尺寸闪烁）
+            // 首启 0 模型以宽敞 1120×760 Welcome 居中显示；已有模型直接 1460×920 展开工作台（零尺寸闪烁）
             if let Some(win) = app.get_webview_window("main") {
                 if has_models {
                     let _ = win.set_min_size(Some(tauri::LogicalSize::new(1080.0, 700.0)));
                     let _ = win.set_size(tauri::LogicalSize::new(1460.0, 920.0));
                 } else {
-                    let _ = win.set_min_size(Some(tauri::LogicalSize::new(740.0, 540.0)));
-                    let _ = win.set_size(tauri::LogicalSize::new(780.0, 580.0));
+                    let _ = win.set_min_size(Some(tauri::LogicalSize::new(880.0, 620.0)));
+                    let _ = win.set_size(tauri::LogicalSize::new(1120.0, 760.0));
                 }
                 let _ = win.center();
                 let _ = win.show();
@@ -738,4 +746,24 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tauri_conf_asset_protocol_allows_dot_corse_directories() {
+        let raw = include_str!("../tauri.conf.json");
+        let v: serde_json::Value = serde_json::from_str(raw).expect("valid tauri.conf.json");
+        let scope = &v["app"]["security"]["assetProtocol"]["scope"];
+        assert_eq!(
+            scope["requireLiteralLeadingDot"].as_bool(),
+            Some(false),
+            "assetProtocol.scope.requireLiteralLeadingDot must be false so ~/.corse and .corse-dev load images/videos on macOS"
+        );
+        let allow = scope["allow"].as_array().expect("scope.allow array");
+        assert!(
+            allow.iter().any(|x| x.as_str() == Some("$HOME/.corse/**")),
+            "scope.allow must explicitly include $HOME/.corse/**"
+        );
+    }
 }
