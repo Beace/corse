@@ -69,13 +69,17 @@ jobs:
           releaseBody: |
             ## Corse ${{ steps.meta.outputs.tag }} (macOS Apple Silicon)
 
-            ### What's New in v1.1.1
-            - **Standard `~/.corse` App Data Directory & Dev/Release Isolation**:
-              - Release builds now store `.venv`, downloaded Hugging Face / ModelScope models (`models/`), generated images/videos, traces, and `sessions.json` (`outputs/`) cleanly under **`~/.corse/`** (avoiding macOS `~/Documents` TCC prompts and iCloud Drive sync), with automatic migration from legacy `~/Documents/Corse` and automatic `sessions.json` path rebasing.
-              - Bundled Python workers now execute directly from `Corse.app/Contents/Resources/workers/` so every in-app update immediately runs the latest worker scripts without stale copies.
-              - Development builds (`npm run tauri dev`) isolate runtime data under gitignored `<repo>/.corse-dev/` (override anytime via `CORSE_HOME`).
-            - **Seamless In-App Auto-Updater Relaunch**: Cleanly shuts down background MLX worker processes and bypasses the manual quit confirmation dialog during one-click updater relaunch.
-            - **Includes all v1.1.0 improvements**: Unified left-sidebar Video (`LTX-2.3`) sessions, Session Mode Binding (`Image / Model PK / Video`), and full-stack fault recovery (`engine_crashed` self-healing banner, partial Model PK retry, and discard-and-restore-prompt).
+            ### What's New in v1.2.0
+            - **17 Categorized Native Apple Silicon MLX Models (1-Click Install & Run)**:
+              - Expanded the built-in catalog from 7 to **17 verified MLX models** across 5 clear categories: **Photoreal & General** (`Z-Image-Turbo 4-bit/8-bit`, `FLUX.3 Image Klein`, `FLUX.2 Klein 4B/9B`, `Krea 2 Turbo`, `Iris 3B Turbo`), **CJK & Design** (`Qwen-Image-2.1`, `Ideogram 4.6 Dev`, `Ming-Image Design`, `ERNIE-Image Turbo`, `MOSS-Image SFT`), **Anime & 2D** (`Anima Turbo`, `Anima Aesthetic`), **Instruction Edit** (`FLUX.1 Kontext Dev`, `FIBO 2.0 Edit Turbo`), and **Audio-Video** (`LTX-2.3 Distilled`).
+              - Supports official HuggingFace and optional ModelScope / HF-Mirror fast downloads with resumable checkpoints and hot-switching inside Corse.
+            - **Real-Time Mac Hardware Probe & Smart Local Recommendations**:
+              - Captures real Apple Silicon chip, CPU/GPU cores, unified memory, safe usable VRAM pool, and internal SSD free space at startup (`sysctl` / `ioreg` / `statvfs`), tagging every model with live hardware-fit badges (`Best for This Mac`, `Smooth`, `Tight RAM`, `Exceeds RAM`) and one-click `✦ Recommended for This Mac` filtering.
+            - **Unified Full Model Hub, Composer `+ Add Model` & Categorized S4 Drawer**:
+              - First-run onboarding and the new **`+ Add Model`** button inside the shared composer model picker (Image & Model PK) open the unified hardware-aware model discovery & installation hub showing all models by default.
+              - Upgraded the right-side S4 Model Library drawer with hardware summary, category & install-state filter pills (`All` / `Installed` / `Not Installed` / 5 categories), and zero-flicker Keyed DOM rendering.
+            - **Explicit Installed vs. Uninstalled Badges & Anti-Duplicate-Install Guard**:
+              - Clear `✓ Installed` / `● Resident` vs `Not Installed` / `Resume` badges across Onboarding, S4 Drawer, and M1 Picker, plus frontend + backend (`model_downloader.py`) idempotent guards to prevent re-downloading already installed models.
 
             ### Install / Upgrade
             - **Existing users**: Click the top-right **Update (`↑`)** icon inside Corse (or `Corse → Check for Updates…` in the macOS menu bar) to upgrade directly via `latest.json`.

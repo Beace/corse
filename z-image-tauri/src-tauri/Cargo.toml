@@ -1,6 +1,6 @@
 [package]
 name = "corse"
-version = "1.1.1"
+version = "1.2.0"
 description = "Corse — Local Apple Silicon MLX AI Creation & Tracing Studio"
 authors = ["Beace"]
 license = "MIT"
