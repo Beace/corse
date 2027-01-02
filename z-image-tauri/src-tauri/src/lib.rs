@@ -622,6 +622,12 @@ fn delete_image(state: State<'_, AppState>, path: String) -> Result<(), String> 
     state.engine.delete_output_image(&path)
 }
 
+#[tauri::command]
+fn prepare_for_relaunch(state: State<'_, AppState>) {
+    state.allow_exit.store(true, Ordering::SeqCst);
+    state.engine.shutdown_worker();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -705,6 +711,7 @@ pub fn run() {
             get_app_version,
             set_window_mode,
             ensure_mlx_env,
+            prepare_for_relaunch,
         ])
         .build(tauri::generate_context!())
         .expect("构建 Corse 应用失败");

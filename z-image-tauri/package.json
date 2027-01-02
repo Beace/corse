@@ -1,7 +1,7 @@
 {
   "name": "corse",
   "private": true,
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Corse — Local Apple Silicon MLX AI Creation & Tracing Studio",
   "license": "MIT",
   "repository": {

@@ -69,17 +69,17 @@ jobs:
           releaseBody: |
             ## Corse ${{ steps.meta.outputs.tag }} (macOS Apple Silicon)
 
-            ### What's New in v1.1.0
-            - **Unified Video Sessions (`LTX-2.3`)**: Video generation now lives alongside Image & Model PK in the left sidebar session list and conversational stream, with automatic migration of existing `outputs/videos/*.mp4` clips.
-            - **Session Mode Binding**: Empty draft sessions freely switch across **Image / Model PK / Video** with live UI updates; once a conversation starts, the session locks cleanly to its mode while cross-mode card & Lightbox actions branch into a fresh session.
-            - **Full-Stack Fault Recovery & Self-Healing**:
-              - Rust worker watchdog detects unexpected `mlx_worker.py` / `video_worker.py` / `model_downloader.py` crashes or OOM exits (`exit=137`), clears hung states, and surfaces an inline **One-Click Restart Engine / Repair Environment** banner.
-              - Model PK isolates single-model errors without aborting healthy models, and adds **Retry Incomplete Only (`↻ 仅补跑未完成`)** and per-cell retry (`↻ 单独补跑`).
-              - Failed or interrupted turns across all 3 modes offer **In-Place Retry** and **Discard & Restore Prompt (`⌫ 删掉此轮，回填重来`)** (automatically unlocking mode switching when the first turn is cleared), plus graceful recovery cards for moved/deleted local files.
-            - **Streamlined Trilingual Docs**: Updated English, 简体中文, and 日本語 READMEs with native localized UI screenshots and standalone `DEVELOPMENT.md`.
+            ### What's New in v1.1.1
+            - **Standard `~/.corse` App Data Directory & Dev/Release Isolation**:
+              - Release builds now store `.venv`, downloaded Hugging Face / ModelScope models (`models/`), generated images/videos, traces, and `sessions.json` (`outputs/`) cleanly under **`~/.corse/`** (avoiding macOS `~/Documents` TCC prompts and iCloud Drive sync), with automatic migration from legacy `~/Documents/Corse` and automatic `sessions.json` path rebasing.
+              - Bundled Python workers now execute directly from `Corse.app/Contents/Resources/workers/` so every in-app update immediately runs the latest worker scripts without stale copies.
+              - Development builds (`npm run tauri dev`) isolate runtime data under gitignored `<repo>/.corse-dev/` (override anytime via `CORSE_HOME`).
+            - **Seamless In-App Auto-Updater Relaunch**: Cleanly shuts down background MLX worker processes and bypasses the manual quit confirmation dialog during one-click updater relaunch.
+            - **Includes all v1.1.0 improvements**: Unified left-sidebar Video (`LTX-2.3`) sessions, Session Mode Binding (`Image / Model PK / Video`), and full-stack fault recovery (`engine_crashed` self-healing banner, partial Model PK retry, and discard-and-restore-prompt).
 
-            ### Install
-            Download `Corse_*_aarch64.dmg` below to install on Apple Silicon Mac (macOS 14+), or update directly in-app via the top-right Auto-Updater (`latest.json`).
+            ### Install / Upgrade
+            - **Existing users**: Click the top-right **Update (`↑`)** icon inside Corse (or `Corse → Check for Updates…` in the macOS menu bar) to upgrade directly via `latest.json`.
+            - **Fresh install**: Download `Corse_*_aarch64.dmg` below and drag **Corse** to `/Applications` (Apple Silicon Mac, macOS 14+).
           releaseDraft: false
           prerelease: false
           includeUpdaterJson: true
